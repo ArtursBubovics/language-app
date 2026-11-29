@@ -1460,18 +1460,22 @@ def supabase_pull(lid: str) -> bool:
             if "streak" in gp_t: cur_g_streaks = dict(zip(gp_t["rule"], gp_t["streak"]))
             if "due_date" in gp_t: cur_g_due = dict(zip(gp_t["rule"], gp_t["due_date"]))
             if "star_days" in gp_t: cur_g_days = dict(zip(gp_t["rule"], gp_t["star_days"]))
+    cur_gb_records = []
     if "grammar_base" in lang.get("tables", {}):
         gb_t = lang["tables"]["grammar_base"]
         if isinstance(gb_t, pd.DataFrame):
             if "pack_id" in gb_t: cur_g_packs = dict(zip(gb_t["rule"], gb_t["pack_id"]))
             if "topic" in gb_t: cur_g_topics = dict(zip(gb_t["rule"], gb_t["topic"]))
+            cur_gb_records = gb_t.to_dict("records")
 
     g_res = client.table("grammar").select("*").eq("lang", lid).order("id").execute()
     g_rows = g_res.data or []
     if g_rows:
         base_list, pool_list = [], []
+        cloud_rules_seen = set()
         for r in g_rows:
             rule = r["rule"]
+            cloud_rules_seen.add(rule)
             pid = int(r.get("pack_id") or cur_g_packs.get(rule) or RULE_PACK_MAP.get(rule, 25))
             top_title = cur_g_topics.get(rule) or PACK_TITLES.get(pid, PACK_TITLES[25])
             base_list.append({
@@ -1490,6 +1494,24 @@ def supabase_pull(lid: str) -> bool:
                 "star_days": int(r.get("star_days")) if r.get("star_days") is not None and pd.notna(r.get("star_days")) and int(r.get("star_days", 0)) > 0 else cur_g_days.get(rule, 5),
                 "pack_id": pid, "topic": top_title
             })
+        # Доливаем новые карточки из локального data.json, если облако ещё не содержит их
+        for loc_r in cur_gb_records:
+            loc_rule = str(loc_r.get("rule", "")).strip()
+            if loc_rule and loc_rule not in cloud_rules_seen:
+                cloud_rules_seen.add(loc_rule)
+                pid = int(loc_r.get("pack_id") or RULE_PACK_MAP.get(loc_rule, 25))
+                top_title = PACK_TITLES.get(pid, loc_r.get("topic") or PACK_TITLES[25])
+                base_list.append({
+                    "rule": loc_rule, "cheat": loc_r.get("cheat", ""), "phrase": loc_r.get("phrase", ""),
+                    "phrase_tr": loc_r.get("phrase_tr", ""), "extra": loc_r.get("extra", ""),
+                    "pack_id": pid, "topic": top_title
+                })
+                pool_list.append({
+                    "rule": loc_rule, "type": "Выпускник", "cheat": loc_r.get("cheat", ""),
+                    "position": 0, "interval": 0, "reviews": 0, "last": "",
+                    "weight": 1.0, "streak": 0, "due_date": "", "star_days": 5,
+                    "pack_id": pid, "topic": top_title
+                })
         lang["tables"]["grammar_base"] = normalize("grammar_base", pd.DataFrame(base_list))
         lang["tables"]["grammar_pool"] = reorder(normalize("grammar_pool", pd.DataFrame(pool_list)))
 
@@ -1645,6 +1667,26 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
             "due_date": str(r.get("due_date", "")),
             "star_days": int(r.get("star_days", 5)),
         })
+    # Защита от затирания: сохраняем любые новые карточки из облака, которых ещё нет в этой вкладке
+    try:
+        local_g_rules = {row["rule"] for row in g_rows}
+        cloud_g_now = client.table("grammar").select("*").eq("lang", lid).execute().data or []
+        for cr in cloud_g_now:
+            if cr.get("rule") and cr["rule"] not in local_g_rules:
+                local_g_rules.add(cr["rule"])
+                g_rows.append({
+                    "lang": lid, "rule": cr["rule"], "cheat": cr.get("cheat", ""),
+                    "phrase": cr.get("phrase", ""), "phrase_tr": cr.get("phrase_tr", ""),
+                    "extra": cr.get("extra", ""), "type": cr.get("type", "Выпускник"),
+                    "interval": int(cr.get("interval") or 0), "reviews": int(cr.get("reviews") or 0),
+                    "last_review": str(cr.get("last_review") or ""),
+                    "weight": round(float(cr.get("weight") if cr.get("weight") is not None else 1.0), 1),
+                    "streak": int(cr.get("streak") or 0),
+                    "due_date": str(cr.get("due_date") or ""),
+                    "star_days": int(cr.get("star_days") or 5),
+                })
+    except Exception:
+        pass
     client.table("grammar").delete().eq("lang", lid).execute()
     if g_rows:
         _safe_cloud_insert(client, "grammar", g_rows)
