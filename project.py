@@ -30,13 +30,16 @@ DATA_FILE = Path(__file__).with_name("data.json")
 
 TOP_N = 30       # "горлышко"
 MAX_GRAD = 10    # максимум карточек в активном изучении/повторении в top30
-TYPES = ["Выпускник", "Повторяем", "Старичок"]
+TYPES = ["Выпускник", "Заморожена", "Старичок"]
 TYPE_STYLE = {
     "Выпускник": {"bg": "#fff3e0", "border": "#fb8c00", "fg": "#b38600", "dot": "🟡"},
-    "Повторяем": {"bg": "#fff3e0", "border": "#ff7043", "fg": "#d84315", "dot": "🟠"},
+    "Заморожена": {"bg": "#e0f7fa", "border": "#00acc1", "fg": "#006064", "dot": "❄️"},
     "Старичок": {"bg": "#e3f2fd", "border": "#1e88e5", "fg": "#1976d2", "dot": "🔵"},
 }
-INT_COLS = {"position", "interval", "reviews", "streak", "star_days", "pack_id"}
+INT_COLS = {"position", "interval", "reviews", "streak", "star_days", "pack_id", "thaw_progress", "thaw_interval"}
+FLOAT_COLS = {"weight", "thaw_coeff"}
+BOOL_COLS = {"in_stack", "is_frozen"}
+CRYO_COLS = ["is_frozen", "thaw_progress", "thaw_interval", "thaw_coeff", "next_thaw_date"]
 SPEECH_CODES = ["es-ES", "en-GB", "en-US", "lv-LV", "de-DE", "fr-FR", "it-IT", "pl-PL", "pt-PT", "ru-RU"]
 VOCAB_KINDS = ("vocab", "vocab_rev")
 
@@ -51,9 +54,9 @@ COLS = {
     "vocab_base": [k for k, _ in FIELDS["vocab"]],
     "grammar_base": [k for k, _ in FIELDS["grammar"]] + ["pack_id", "topic"],
     "stack": ["phrase", "note", "pron", "phrase_ex", "phrase_tr", "extra"],
-    "vocab_pool": ["word", "type", "position", "interval", "reviews", "last", "weight", "streak", "due_date", "star_days"],
-    "vocab_rev_pool": ["word", "type", "position", "interval", "reviews", "last", "weight", "streak", "due_date", "star_days"],
-    "grammar_pool": ["rule", "type", "cheat", "position", "interval", "reviews", "last", "weight", "streak", "due_date", "star_days", "pack_id", "topic"],
+    "vocab_pool": ["word", "type", "position", "interval", "reviews", "last", "weight", "streak", "due_date", "star_days"] + CRYO_COLS,
+    "vocab_rev_pool": ["word", "type", "position", "interval", "reviews", "last", "weight", "streak", "due_date", "star_days"] + CRYO_COLS,
+    "grammar_pool": ["rule", "type", "cheat", "position", "interval", "reviews", "last", "weight", "streak", "due_date", "star_days", "pack_id", "topic"] + CRYO_COLS,
 }
 PACK_TITLES = {
     1: "🧭 Пак 1: Глагол ESTAR (6)",
@@ -911,21 +914,148 @@ DEFAULT_LANGS = [
 
 # ================= ДАННЫЕ И ХРАНЕНИЕ =================
 
+def calc_thaw_interval(progress: int, coeff: float = 1.0) -> int:
+    """Вычисляет интервал оттаивания (дни) напрямую от прогресса оттаивания (0..75%) и коэффициента."""
+    p = int(progress or 0)
+    if p >= 75:
+        base = 5
+    elif p >= 50:
+        base = 3
+    elif p >= 25:
+        base = 2
+    else:
+        base = 1
+    c = max(0.5, min(2.0, float(coeff if coeff is not None else 1.0)))
+    return max(1, int(round(base * c)))
+
+
+def pack_cryo_due(row: dict) -> str:
+    """Упаковывает крио-метаданные в строку due_date для 100% совместимости с текущей схемой Supabase."""
+    cur_type = str(row.get("type", "")).strip()
+    is_f = bool(row.get("is_frozen", False)) or cur_type == "Заморожена"
+    raw_due = str(row.get("due_date", "") or "").strip()
+    if raw_due.startswith("CRYO|"):
+        return raw_due if is_f else ""
+    if not is_f:
+        return raw_due
+    p = max(0, min(100, int(row.get("thaw_progress") or 0)))
+    tc = max(0.5, min(2.0, round(float(row.get("thaw_coeff") if row.get("thaw_coeff") is not None else 1.0), 2)))
+    ti = max(1, int(row.get("thaw_interval") or calc_thaw_interval(p, tc)))
+    nd = str(row.get("next_thaw_date", "") or "").strip()
+    return f"CRYO|p={p}|i={ti}|c={tc:.2f}|n={nd}|d={raw_due}"
+
+
+def unpack_cryo_due(raw_due: str, raw_type: str = "") -> dict:
+    """Распаковывает крио-метаданные из due_date (поддерживает и автомиграцию legacy 'Повторяем')."""
+    s = str(raw_due or "").strip()
+    t = str(raw_type or "").strip()
+    res = {
+        "type": t if t in TYPES else ("Заморожена" if t == "Повторяем" else "Выпускник"),
+        "due_date": "",
+        "is_frozen": False,
+        "thaw_progress": 0,
+        "thaw_interval": 1,
+        "thaw_coeff": 1.0,
+        "next_thaw_date": "",
+    }
+    if s.startswith("CRYO|"):
+        kv = {}
+        for part in s.split("|")[1:]:
+            if "=" in part:
+                k, v = part.split("=", 1)
+                kv[k] = v
+        p = max(0, min(100, int(kv.get("p", 0) or 0)))
+        try:
+            tc = max(0.5, min(2.0, round(float(kv.get("c", 1.0) or 1.0), 2)))
+        except ValueError:
+            tc = 1.0
+        ti = max(1, int(kv.get("i", calc_thaw_interval(p, tc)) or calc_thaw_interval(p, tc)))
+        res.update({
+            "type": "Заморожена",
+            "is_frozen": True,
+            "thaw_progress": p,
+            "thaw_interval": ti,
+            "thaw_coeff": tc,
+            "next_thaw_date": kv.get("n", "").strip(),
+            "due_date": kv.get("d", "").strip(),
+        })
+        return res
+
+    res["due_date"] = s
+    if t in ("Повторяем", "Заморожена"):
+        # Автомиграция legacy 'Повторяем' -> 'Заморожена' (25%, готова к проверке)
+        init_p = 25 if t == "Повторяем" else 0
+        res.update({
+            "type": "Заморожена",
+            "is_frozen": True,
+            "thaw_progress": init_p,
+            "thaw_interval": calc_thaw_interval(init_p, 1.0),
+            "thaw_coeff": 1.0,
+            "next_thaw_date": today_str() if t == "Повторяем" else s,
+        })
+    return res
+
+
 def normalize(key, df):
-    df = pd.DataFrame(df).reindex(columns=COLS[key])
+    raw_df = pd.DataFrame(df)
+    has_legacy_repeat = (
+        "type" in raw_df.columns
+        and (raw_df["type"].astype(str) == "Повторяем").any()
+    )
+    legacy_repeat_mask = (
+        (raw_df["type"].astype(str) == "Повторяем").values
+        if has_legacy_repeat
+        else None
+    )
+    df = raw_df.reindex(columns=COLS[key])
     for c in COLS[key]:
         if c in INT_COLS:
-            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
-        elif c == "weight":
-            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(1.0).round(1).astype(float)
+            default_int = 1 if c == "thaw_interval" else 0
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(default_int).astype(int)
+        elif c in FLOAT_COLS:
+            decimals = 2 if c == "thaw_coeff" else 1
+            df[c] = pd.to_numeric(df[c], errors="coerce").fillna(1.0).round(decimals).astype(float)
         elif c == "type":
-            df[c] = df[c].where(df[c].isin(TYPES), "Выпускник")
-        elif c == "in_stack":
+            s_type = df[c].fillna("").astype(str)
+            s_type = s_type.replace({"Повторяем": "Заморожена"})
+            df[c] = s_type.where(s_type.isin(TYPES), "Выпускник")
+        elif c in BOOL_COLS:
             df[c] = df[c].apply(lambda v: True if str(v).lower() in ("true", "1", "t", "yes", "да") or v is True else False)
         else:
             df[c] = df[c].fillna("").astype(str)
+    # Распаковываем CRYO-строки из due_date, если они попали напрямую
+    if "due_date" in df.columns and "is_frozen" in df.columns and not df.empty:
+        cryo_due_mask = df["due_date"].str.startswith("CRYO|")
+        if cryo_due_mask.any():
+            for idx in df.index[cryo_due_mask]:
+                meta = unpack_cryo_due(df.at[idx, "due_date"], df.at[idx, "type"])
+                df.at[idx, "type"] = meta["type"]
+                df.at[idx, "due_date"] = meta["due_date"]
+                df.at[idx, "is_frozen"] = meta["is_frozen"]
+                df.at[idx, "thaw_progress"] = meta["thaw_progress"]
+                df.at[idx, "thaw_interval"] = meta["thaw_interval"]
+                df.at[idx, "thaw_coeff"] = meta["thaw_coeff"]
+                df.at[idx, "next_thaw_date"] = meta["next_thaw_date"]
+    # Автомиграция старых карточек 'Повторяем' -> 'Заморожена' (25%)
+    if legacy_repeat_mask is not None and "is_frozen" in df.columns and not df.empty:
+        for idx, is_leg in zip(df.index, legacy_repeat_mask):
+            if is_leg:
+                df.at[idx, "type"] = "Заморожена"
+                df.at[idx, "is_frozen"] = True
+                if int(df.at[idx, "thaw_progress"]) <= 0:
+                    df.at[idx, "thaw_progress"] = 25
+                df.at[idx, "thaw_interval"] = calc_thaw_interval(int(df.at[idx, "thaw_progress"]), float(df.at[idx, "thaw_coeff"]))
+                if not str(df.at[idx, "next_thaw_date"]).strip():
+                    df.at[idx, "next_thaw_date"] = today_str()
+    # Синхронизируем is_frozen <-> type == 'Заморожена' и защищаем границы
+    if "type" in df.columns and "is_frozen" in df.columns and not df.empty:
+        df.loc[df["is_frozen"] & (df["type"] != "Заморожена"), "type"] = "Заморожена"
+        df["is_frozen"] = df["type"] == "Заморожена"
+        df["thaw_progress"] = df["thaw_progress"].clip(lower=0, upper=100).astype(int)
+        df["thaw_interval"] = df["thaw_interval"].clip(lower=1).astype(int)
+        df["thaw_coeff"] = df["thaw_coeff"].clip(lower=0.5, upper=2.0).round(2).astype(float)
     if "star_days" in df.columns and "type" in df.columns:
-        df.loc[(df["type"] == "Старичок") & (df["star_days"] <= 0), "star_days"] = 5
+        df.loc[df["type"].isin(["Старичок", "Заморожена"]) & (df["star_days"] <= 0), "star_days"] = 5
     return df.reset_index(drop=True)
 
 
@@ -1059,24 +1189,28 @@ def reorder(df):
     df["interval"] = pd.to_numeric(df["interval"], errors="coerce").fillna(0).astype(int)
     today_str = date.today().isoformat()
 
-    # Вариант Б (без спящего режима):
-    # Карточки-«Старички» не уходят в конец очереди, а продолжают крутиться в активной колоде.
-    # Карточки с наступившим сроком проверки (due_date <= today) получают приоритет проверки.
+    # Вариант Б (без спящего режима) + Криосистема SRS 2.0:
+    # Карточки с наступившим сроком плановой проверки (Старичок: due_date <= today)
+    # ИЛИ с наступившим днём проверки оттаивания (Заморожена: next_thaw_date <= today)
+    # выходят в приоритет проверки.
     df_due_col = df["due_date"].astype(str).str.strip() if "due_date" in df.columns else pd.Series([""] * len(df))
+    df_thaw_col = df["next_thaw_date"].astype(str).str.strip() if "next_thaw_date" in df.columns else pd.Series([""] * len(df))
     is_due_star = (df["type"] == "Старичок") & ((df_due_col == "") | (df_due_col <= today_str))
+    is_due_cryo = (df["type"] == "Заморожена") & ((df_thaw_col == "") | (df_thaw_col <= today_str))
+    is_due_any = is_due_star | is_due_cryo
 
-    df["_sort_prio"] = is_due_star.map(lambda x: 0 if x else 1)
+    df["_sort_prio"] = is_due_any.map(lambda x: 0 if x else 1)
     sorted_df = df.sort_values(["_sort_prio", "interval"], kind="stable").drop(columns=["_sort_prio"])
 
     # Горлышко TOP_N (30) и MAX_GRAD (10):
-    # В активном окне top_idx может быть не более MAX_GRAD активных новичков (Выпускник, Повторяем),
-    # чтобы новые слова не забивали колоду.
+    # В активном окне top_idx может быть не более MAX_GRAD активных новичков (Выпускник),
+    # чтобы новые слова не забивали колоду. Замороженные (освоенные) не забивают лимит новичков.
     top_idx = []
     over_idx = []
     grads = 0
 
     for idx, row in sorted_df.iterrows():
-        is_active = row["type"] in ("Выпускник", "Повторяем")
+        is_active = row["type"] == "Выпускник"
         if len(top_idx) < TOP_N and (not is_active or grads < MAX_GRAD):
             top_idx.append(idx)
             grads += int(is_active)
@@ -1122,7 +1256,11 @@ def sync_pool(kind, lang=None):
     new_rows = []
     for k, v in mapping.items():
         if k not in existing:
-            row = {name: k, "type": "Выпускник", "position": 0, "interval": 0, "reviews": 0, "last": "", "weight": 1.0, "streak": 0, "due_date": "", "star_days": 5}
+            row = {
+                name: k, "type": "Выпускник", "position": 0, "interval": 0, "reviews": 0, "last": "",
+                "weight": 1.0, "streak": 0, "due_date": "", "star_days": 5,
+                "is_frozen": False, "thaw_progress": 0, "thaw_interval": 1, "thaw_coeff": 1.0, "next_thaw_date": "",
+            }
             if kind == "grammar":
                 row["cheat"] = v
                 pid = RULE_PACK_MAP.get(k, 25)
@@ -1228,6 +1366,10 @@ def grade_item(kind, level, lang=None, item_idx=None, card_name=None):
     df = target_lang["tables"][cfg["pool"]].copy()
     if df.empty:
         return
+    # Гарантируем наличие всех крио-колонок на случай старых DataFrame из тестов
+    for col, default_v in (("is_frozen", False), ("thaw_progress", 0), ("thaw_interval", 1), ("thaw_coeff", 1.0), ("next_thaw_date", "")):
+        if col not in df.columns:
+            df[col] = default_v
     if card_name is not None and name in df.columns:
         matches = df.index[df[name] == card_name].tolist()
         i = matches[0] if matches else (df.index[0] if item_idx is None else item_idx)
@@ -1235,12 +1377,23 @@ def grade_item(kind, level, lang=None, item_idx=None, card_name=None):
         i = df.index[0] if item_idx is None else item_idx
 
     cur_type = str(df.at[i, "type"])
+    if cur_type == "Повторяем":
+        cur_type = "Заморожена"
+        df.at[i, "type"] = "Заморожена"
+        df.at[i, "is_frozen"] = True
+        if int(df.at[i, "thaw_progress"]) <= 0:
+            df.at[i, "thaw_progress"] = 25
+
     cur_streak = int(df.at[i, "streak"]) if "streak" in df and pd.notna(df.at[i, "streak"]) else 0
     cur_days = int(df.at[i, "star_days"]) if "star_days" in df and pd.notna(df.at[i, "star_days"]) and int(df.at[i, "star_days"]) > 0 else 5
     cur_w = float(df.at[i, "weight"]) if "weight" in df and pd.notna(df.at[i, "weight"]) else 1.0
+    cur_thaw_prog = int(df.at[i, "thaw_progress"]) if pd.notna(df.at[i, "thaw_progress"]) else 0
+    cur_thaw_coeff = float(df.at[i, "thaw_coeff"]) if pd.notna(df.at[i, "thaw_coeff"]) and float(df.at[i, "thaw_coeff"]) > 0 else 1.0
+    next_thaw_str = str(df.at[i, "next_thaw_date"]).strip() if pd.notna(df.at[i, "next_thaw_date"]) else ""
 
     today = date.today()
     is_star = cur_type == "Старичок"
+    is_frozen = cur_type == "Заморожена"
 
     due_str = str(df.at[i, "due_date"]).strip() if "due_date" in df and pd.notna(df.at[i, "due_date"]) else ""
     is_due = True
@@ -1252,14 +1405,11 @@ def grade_item(kind, level, lang=None, item_idx=None, card_name=None):
 
     if is_star:
         if is_due:
-            # Наступил день повторения по интервалу!
+            # Наступил плановый день проверки Главного интервала!
             if level == "easy":
-                # Успешное повторение в день интервала (1 раз):
-                # 1) Коэффициент увеличивается (+0.1)
                 cur_w = min(2.5, round(cur_w + 0.1, 1))
                 df.at[i, "weight"] = cur_w
 
-                # 2) Новый интервал масштабируется с учётом выросшего коэффициента
                 multiplier = max(1.4, round(2.0 * cur_w, 2))
                 next_days = max(cur_days + 2, int(round(cur_days * multiplier)))
 
@@ -1267,52 +1417,133 @@ def grade_item(kind, level, lang=None, item_idx=None, card_name=None):
                 df.at[i, "due_date"] = (today + timedelta(days=next_days)).isoformat()
                 df.at[i, "streak"] = cur_streak + 1
                 df.at[i, "type"] = "Старичок"
+                df.at[i, "is_frozen"] = False
 
-                flash(f"🔵 Повторение подтверждено! Коэф: +0.1 (x{cur_w:.1f}) → следующий интервал: {next_days} дн. ({df.at[i, 'due_date']})")
+                flash(f"🔵 Повторение подтверждено! Коэф: +0.1 (x{cur_w:.1f}) → Главный интервал: {next_days} дн. ({df.at[i, 'due_date']})")
+            elif level == "norm":
+                # Лёгкий иней (50%): Главный интервал НЕ сгорает, встаёт на паузу!
+                init_p = 50
+                init_tc = cur_thaw_coeff
+                init_ti = calc_thaw_interval(init_p, init_tc)
+                next_td = (today + timedelta(days=init_ti)).isoformat()
+
+                df.at[i, "type"] = "Заморожена"
+                df.at[i, "is_frozen"] = True
+                df.at[i, "star_days"] = cur_days  # Несгораемый чекпоинт!
+                df.at[i, "thaw_progress"] = init_p
+                df.at[i, "thaw_coeff"] = init_tc
+                df.at[i, "thaw_interval"] = init_ti
+                df.at[i, "next_thaw_date"] = next_td
+
+                flash(f"❄️ Лёгкий иней (50%)! Главный интервал ({cur_days} дн) сохранён в сейфе на паузе. Проверка оттаивания через {init_ti} дн ({next_td}).")
             else:
-                # Оступился в день повторения («Сложно» или «Норм»):
-                # Карточка переходит в «Повторяем», коэфф падает на -0.2, интервал откатывается на 1 шаг назад
-                cur_w = max(0.5, round(cur_w - 0.2, 1))
-                prev_days = max(5, cur_days // 2)
+                # «Сложно» (забыл) -> Глубокий лёд (0%): Главный интервал НЕ сгорает, встаёт на паузу!
+                init_p = 0
+                init_tc = max(0.5, round(cur_thaw_coeff - 0.1, 2))
+                init_ti = calc_thaw_interval(init_p, init_tc)
+                next_td = (today + timedelta(days=init_ti)).isoformat()
 
-                df.at[i, "weight"] = cur_w
-                df.at[i, "star_days"] = prev_days
-                df.at[i, "due_date"] = ""
-                df.at[i, "type"] = "Повторяем"
-                df.at[i, "streak"] = 0
+                df.at[i, "type"] = "Заморожена"
+                df.at[i, "is_frozen"] = True
+                df.at[i, "star_days"] = cur_days  # Несгораемый чекпоинт!
+                df.at[i, "thaw_progress"] = init_p
+                df.at[i, "thaw_coeff"] = init_tc
+                df.at[i, "thaw_interval"] = init_ti
+                df.at[i, "next_thaw_date"] = next_td
 
-                flash(f"🟠 Карточка переведена в «Повторяем». Коэф: -0.2 (x{cur_w:.1f}), откат интервала до {prev_days} дн. Нужно 3 «Легко» подряд, чтобы вернуть «Старичка».")
+                flash(f"🧊 Карточка в Криокамере (0%)! Главный интервал ({cur_days} дн) в сейфе на паузе. Первый прогрев через {init_ti} дн ({next_td}).")
         else:
             # Карточка-Старичок активна в общей колоде (плановый срок проверки ещё впереди)
-            flash(f"🔵 Повторение в колоде! Плановая проверка: {due_str}. Карточка перемещена в очереди.")
+            flash(f"🔵 Повторение в колоде! Плановая проверка: {due_str}. Главный интервал ({cur_days} дн) в безопасности.")
+
+    elif is_frozen:
+        # Криокамера: 3-позиционный Термостат (двигается ТОЛЬКО когда наступил день проверки оттаивания!)
+        is_thaw_due = True
+        if next_thaw_str:
+            try:
+                is_thaw_due = (date.fromisoformat(next_thaw_str) <= today)
+            except ValueError:
+                is_thaw_due = True
+
+        if not is_thaw_due:
+            flash(f"❄️ Повторение в Криокамере ({cur_thaw_prog}%)! День проверки оттаивания: {next_thaw_str} — термометр не тронут.")
+        else:
+            if level == "easy":
+                new_prog = cur_thaw_prog + 25
+                new_tc = min(2.0, round(cur_thaw_coeff + 0.1, 2))
+                if new_prog >= 100:
+                    # Полная разморозка! Возвращаем «Старичка» с его несгораемым Главным интервалом!
+                    restored_due = (today + timedelta(days=cur_days)).isoformat()
+                    df.at[i, "type"] = "Старичок"
+                    df.at[i, "is_frozen"] = False
+                    df.at[i, "star_days"] = cur_days
+                    df.at[i, "due_date"] = restored_due
+                    df.at[i, "thaw_progress"] = 0
+                    df.at[i, "thaw_interval"] = 1
+                    df.at[i, "thaw_coeff"] = 1.0
+                    df.at[i, "next_thaw_date"] = ""
+
+                    flash(f"🔥 Разморожена на 100%! «Старичок» снова активен — Главный интервал {cur_days} дн возвращён (проверка {restored_due})!")
+                else:
+                    new_ti = calc_thaw_interval(new_prog, new_tc)
+                    next_td = (today + timedelta(days=new_ti)).isoformat()
+                    df.at[i, "thaw_progress"] = new_prog
+                    df.at[i, "thaw_coeff"] = new_tc
+                    df.at[i, "thaw_interval"] = new_ti
+                    df.at[i, "next_thaw_date"] = next_td
+
+                    flash(f"🌤️ Оттаивает: {cur_thaw_prog}% ➔ {new_prog}%! Следующая проверка через {new_ti} дн ({next_td}). Сейф: {cur_days} дн.")
+            elif level == "norm":
+                # Остаётся на месте (0% изменения), интервал оттаивания тот же
+                new_ti = calc_thaw_interval(cur_thaw_prog, cur_thaw_coeff)
+                next_td = (today + timedelta(days=new_ti)).isoformat()
+                df.at[i, "thaw_progress"] = cur_thaw_prog
+                df.at[i, "thaw_interval"] = new_ti
+                df.at[i, "next_thaw_date"] = next_td
+
+                flash(f"⏸️ Температура на месте ({cur_thaw_prog}%). Спокойная проверка через {new_ti} дн ({next_td}).")
+            else:
+                # Подмерзает назад (-25%, минимум 0%), интервал сжимается (спросит чаще)
+                new_prog = max(0, cur_thaw_prog - 25)
+                new_tc = max(0.5, round(cur_thaw_coeff - 0.1, 2))
+                new_ti = calc_thaw_interval(new_prog, new_tc)
+                next_td = (today + timedelta(days=new_ti)).isoformat()
+                df.at[i, "thaw_progress"] = new_prog
+                df.at[i, "thaw_coeff"] = new_tc
+                df.at[i, "thaw_interval"] = new_ti
+                df.at[i, "next_thaw_date"] = next_td
+
+                flash(f"❄️ Чуть подмёрзло: {cur_thaw_prog}% ➔ {new_prog}% · спросим пораньше через {new_ti} дн ({next_td}). Главный интервал ({cur_days} дн) в сейфе!")
+
     else:
-        # Карточка «Выпускник» или «Повторяем» (активное изучение)
+        # Новичок («Выпускник»): единый закон +1 / 0 / -1
         if level == "easy":
             new_streak = cur_streak + 1
             df.at[i, "streak"] = new_streak
 
             if new_streak >= 3:
-                # 3 «Легко» подряд: получает статус «Старичок»!
-                # ВНИМАНИЕ: коэффициент НЕ увеличивается при получении статуса!
-                # Он вырастет только тогда, когда наступит день повторения по интервалу.
-                if cur_type == "Повторяем":
-                    # Возврат в Старички: интервал восстанавливается с сохранённого шага
-                    start_days = cur_days
-                    flash(f"🎉 Статус «Старичок» возвращён! Интервал: {start_days} дн. ({today + timedelta(days=start_days)}). Коэф остался x{cur_w:.1f} (вырастет в день повторения).")
-                else:
-                    # Новый Старичок: стартовые 5 дней * weight
-                    start_days = max(5, int(round(5 * cur_w)))
-                    flash(f"🎉 Карточка стала «Старичком» (3 «Легко»)! Первое повторение через {start_days} дн. ({today + timedelta(days=start_days)}). Коэф: x{cur_w:.1f}")
-
+                start_days = max(5, int(round(5 * cur_w)))
                 df.at[i, "type"] = "Старичок"
+                df.at[i, "is_frozen"] = False
                 df.at[i, "star_days"] = start_days
                 df.at[i, "due_date"] = (today + timedelta(days=start_days)).isoformat()
                 df.at[i, "streak"] = 0
+                df.at[i, "thaw_progress"] = 0
+                df.at[i, "thaw_interval"] = 1
+                df.at[i, "thaw_coeff"] = 1.0
+                df.at[i, "next_thaw_date"] = ""
+
+                flash(f"🎉 Карточка стала «Старичком» (3/3)! Главный интервал: {start_days} дн. ({df.at[i, 'due_date']}). Коэф: x{cur_w:.1f}")
             else:
-                df.at[i, "type"] = cur_type
+                df.at[i, "type"] = "Выпускник"
+        elif level == "norm":
+            # «Норм» держит серию на месте! (2/3 -> 2/3)
+            df.at[i, "streak"] = cur_streak
+            df.at[i, "type"] = "Выпускник"
         else:
-            # «Сложно» или «Норм»: сброс серии, коэфф не меняется
-            df.at[i, "streak"] = 0
+            # «Сложно» мягко откатывает на -1 шаг (2/3 -> 1/3, минимум 0)
+            df.at[i, "streak"] = max(0, cur_streak - 1)
+            df.at[i, "type"] = "Выпускник"
 
     new_w = float(df.at[i, "weight"])
     added_interval = int(round(cfg["offsets"][level] * new_w))
@@ -1386,8 +1617,21 @@ def unpack_stack_row(raw_phrase, raw_note):
     return res
 
 
+def _fetch_cloud_rows(client, table_name: str, lid: str) -> list:
+    """Вытягивает все строки таблицы из Supabase с пагинацией (без лимита в 1000 строк)."""
+    out = []
+    offset = 0
+    while True:
+        batch = client.table(table_name).select("*").eq("lang", lid).order("id").range(offset, offset + 999).execute().data or []
+        out.extend(batch)
+        if len(batch) < 1000:
+            break
+        offset += 1000
+    return out
+
+
 def supabase_pull(lid: str) -> bool:
-    """Забирает данные языка из Supabase и обновляет таблицы в приложении."""
+    """Забирает данные языка из Supabase и обновляет таблицы в приложении (с поддержкой Криосистемы и пагинации)."""
     client = get_supabase_client()
     if not client:
         return False
@@ -1407,9 +1651,16 @@ def supabase_pull(lid: str) -> bool:
         if "due_date" in vr_t: cur_vr_due = dict(zip(vr_t["word"], vr_t["due_date"]))
         if "star_days" in vr_t: cur_vr_days = dict(zip(vr_t["word"], vr_t["star_days"]))
 
-    # 1. Vocab
-    v_res = client.table("vocab").select("*").eq("lang", lid).order("id").execute()
-    v_rows = v_res.data or []
+    # 1. Vocab (с пагинацией — все 1010+ строк! Дедупликация на случай прерванного insert-first)
+    v_rows_raw = _fetch_cloud_rows(client, "vocab", lid)
+    if v_rows_raw:
+        v_dedup = {}
+        for r in v_rows_raw:
+            k_pair = (r.get("word"), r.get("direction", "front"))
+            v_dedup[k_pair] = r  # keep latest by id
+        v_rows = list(v_dedup.values())
+    else:
+        v_rows = []
     if v_rows:
         cur_v_in_stack = {}
         if "vocab_base" in lang.get("tables", {}):
@@ -1428,21 +1679,28 @@ def supabase_pull(lid: str) -> bool:
                     "phrase": r.get("phrase", ""), "phrase_tr": r.get("phrase_tr", ""), "extra": r.get("extra", ""),
                     "in_stack": is_stk
                 }
-            t_type = r.get("type", "Выпускник")
+            raw_type = r.get("type", "Выпускник")
+            is_back = r.get("direction") == "back"
+            raw_due = str(r.get("due_date", "") or (cur_vr_due.get(w, "") if is_back else cur_v_due.get(w, ""))).strip()
+            cryo = unpack_cryo_due(raw_due, raw_type)
             pool_item = {
-                "word": w, "type": t_type, "position": 0,
+                "word": w, "type": cryo["type"], "position": 0,
                 "interval": int(r.get("interval", 0)), "reviews": int(r.get("reviews", 0)),
                 "last": str(r.get("last_review", "")),
-                "weight": round(float(r.get("weight", 1.0)), 1) if r.get("weight") is not None else 1.0
+                "weight": round(float(r.get("weight", 1.0)), 1) if r.get("weight") is not None else 1.0,
+                "due_date": cryo["due_date"],
+                "is_frozen": cryo["is_frozen"],
+                "thaw_progress": cryo["thaw_progress"],
+                "thaw_interval": cryo["thaw_interval"],
+                "thaw_coeff": cryo["thaw_coeff"],
+                "next_thaw_date": cryo["next_thaw_date"],
             }
-            if r.get("direction") == "back":
+            if is_back:
                 pool_item["streak"] = int(r.get("streak")) if r.get("streak") is not None and pd.notna(r.get("streak")) else cur_vr_streaks.get(w, 0)
-                pool_item["due_date"] = str(r.get("due_date", "") or cur_vr_due.get(w, "")).strip()
                 pool_item["star_days"] = int(r.get("star_days")) if r.get("star_days") is not None and pd.notna(r.get("star_days")) and int(r.get("star_days", 0)) > 0 else cur_vr_days.get(w, 5)
                 back_pool.append(pool_item)
             else:
                 pool_item["streak"] = int(r.get("streak")) if r.get("streak") is not None and pd.notna(r.get("streak")) else cur_v_streaks.get(w, 0)
-                pool_item["due_date"] = str(r.get("due_date", "") or cur_v_due.get(w, "")).strip()
                 pool_item["star_days"] = int(r.get("star_days")) if r.get("star_days") is not None and pd.notna(r.get("star_days")) and int(r.get("star_days", 0)) > 0 else cur_v_days.get(w, 5)
                 front_pool.append(pool_item)
 
@@ -1451,7 +1709,7 @@ def supabase_pull(lid: str) -> bool:
         lang["tables"]["vocab_rev_pool"] = reorder(normalize("vocab_rev_pool", pd.DataFrame(back_pool)))
         sync_stack_from_vocab(lang)
 
-    # 2. Grammar
+    # 2. Grammar (с пагинацией и распаковкой Криосистемы)
     cur_g_streaks, cur_g_due, cur_g_days = {}, {}, {}
     cur_g_packs, cur_g_topics = {}, {}
     if "grammar_pool" in lang.get("tables", {}):
@@ -1468,8 +1726,14 @@ def supabase_pull(lid: str) -> bool:
             if "topic" in gb_t: cur_g_topics = dict(zip(gb_t["rule"], gb_t["topic"]))
             cur_gb_records = gb_t.to_dict("records")
 
-    g_res = client.table("grammar").select("*").eq("lang", lid).order("id").execute()
-    g_rows = g_res.data or []
+    g_rows_raw = _fetch_cloud_rows(client, "grammar", lid)
+    if g_rows_raw:
+        g_dedup = {}
+        for r in g_rows_raw:
+            g_dedup[r.get("rule")] = r  # keep latest by id
+        g_rows = list(g_dedup.values())
+    else:
+        g_rows = []
     if g_rows:
         base_list, pool_list = [], []
         cloud_rules_seen = set()
@@ -1483,16 +1747,22 @@ def supabase_pull(lid: str) -> bool:
                 "phrase_tr": r.get("phrase_tr", ""), "extra": r.get("extra", ""),
                 "pack_id": pid, "topic": top_title
             })
-            gt_type = r.get("type", "Выпускник")
+            raw_due = str(r.get("due_date", "") or cur_g_due.get(rule, "")).strip()
+            cryo = unpack_cryo_due(raw_due, r.get("type", "Выпускник"))
             pool_list.append({
-                "rule": rule, "type": gt_type, "cheat": r.get("cheat", ""),
+                "rule": rule, "type": cryo["type"], "cheat": r.get("cheat", ""),
                 "position": 0, "interval": int(r.get("interval", 0)),
                 "reviews": int(r.get("reviews", 0)), "last": str(r.get("last_review", "")),
                 "weight": round(float(r.get("weight", 1.0)), 1) if r.get("weight") is not None else 1.0,
                 "streak": int(r.get("streak")) if r.get("streak") is not None and pd.notna(r.get("streak")) else cur_g_streaks.get(rule, 0),
-                "due_date": str(r.get("due_date", "") or cur_g_due.get(rule, "")).strip(),
+                "due_date": cryo["due_date"],
                 "star_days": int(r.get("star_days")) if r.get("star_days") is not None and pd.notna(r.get("star_days")) and int(r.get("star_days", 0)) > 0 else cur_g_days.get(rule, 5),
-                "pack_id": pid, "topic": top_title
+                "pack_id": pid, "topic": top_title,
+                "is_frozen": cryo["is_frozen"],
+                "thaw_progress": cryo["thaw_progress"],
+                "thaw_interval": cryo["thaw_interval"],
+                "thaw_coeff": cryo["thaw_coeff"],
+                "next_thaw_date": cryo["next_thaw_date"],
             })
         # Доливаем новые карточки из локального data.json, если облако ещё не содержит их
         for loc_r in cur_gb_records:
@@ -1510,7 +1780,8 @@ def supabase_pull(lid: str) -> bool:
                     "rule": loc_rule, "type": "Выпускник", "cheat": loc_r.get("cheat", ""),
                     "position": 0, "interval": 0, "reviews": 0, "last": "",
                     "weight": 1.0, "streak": 0, "due_date": "", "star_days": 5,
-                    "pack_id": pid, "topic": top_title
+                    "pack_id": pid, "topic": top_title,
+                    "is_frozen": False, "thaw_progress": 0, "thaw_interval": 1, "thaw_coeff": 1.0, "next_thaw_date": "",
                 })
         lang["tables"]["grammar_base"] = normalize("grammar_base", pd.DataFrame(base_list))
         lang["tables"]["grammar_pool"] = reorder(normalize("grammar_pool", pd.DataFrame(pool_list)))
@@ -1611,7 +1882,7 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
         except Exception:
             return False
 
-    # 1. Vocab
+    # 1. Vocab (упаковываем Крио-метаданные в due_date + защита от затирания новых слов)
     v_base = {r["word"]: r for r in tb["vocab_base"].to_dict("records")}
     v_rows = []
     for r in tb["vocab_pool"].to_dict("records"):
@@ -1627,7 +1898,7 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
             "last_review": str(r.get("last", "")),
             "weight": round(float(r.get("weight", 1.0)), 1),
             "streak": int(r.get("streak", 0)),
-            "due_date": str(r.get("due_date", "")),
+            "due_date": pack_cryo_due(r),
             "star_days": int(r.get("star_days", 5)),
         })
     for r in tb["vocab_rev_pool"].to_dict("records"):
@@ -1643,14 +1914,41 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
             "last_review": str(r.get("last", "")),
             "weight": round(float(r.get("weight", 1.0)), 1),
             "streak": int(r.get("streak", 0)),
-            "due_date": str(r.get("due_date", "")),
+            "due_date": pack_cryo_due(r),
             "star_days": int(r.get("star_days", 5)),
         })
-    client.table("vocab").delete().eq("lang", lid).execute()
+    old_v_ids = []
+    try:
+        local_v_keys = {(row["word"], row["direction"]) for row in v_rows}
+        cloud_v_now = _fetch_cloud_rows(client, "vocab", lid)
+        old_v_ids = [cr["id"] for cr in cloud_v_now if cr.get("id") is not None]
+        for cr in cloud_v_now:
+            k_pair = (cr.get("word"), cr.get("direction"))
+            if cr.get("word") and k_pair not in local_v_keys:
+                local_v_keys.add(k_pair)
+                v_rows.append({
+                    "lang": lid, "direction": cr.get("direction", "front"), "word": cr["word"],
+                    "translation": cr.get("translation", ""), "pron": cr.get("pron", ""),
+                    "phrase": cr.get("phrase", ""), "phrase_tr": cr.get("phrase_tr", ""),
+                    "extra": cr.get("extra", ""), "in_stack": bool(cr.get("in_stack", False)),
+                    "type": cr.get("type", "Выпускник"),
+                    "interval": int(cr.get("interval") or 0), "reviews": int(cr.get("reviews") or 0),
+                    "last_review": str(cr.get("last_review") or ""),
+                    "weight": round(float(cr.get("weight") if cr.get("weight") is not None else 1.0), 1),
+                    "streak": int(cr.get("streak") or 0),
+                    "due_date": str(cr.get("due_date") or ""),
+                    "star_days": int(cr.get("star_days") or 5),
+                })
+    except Exception:
+        pass
+    # Атомарная схема INSERT-FIRST -> DELETE old_ids: таблица НИКОГДА не станет пустой при сбое сети!
     if v_rows:
-        _safe_cloud_insert(client, "vocab", v_rows)
+        for i_b in range(0, len(v_rows), 200):
+            _safe_cloud_insert(client, "vocab", v_rows[i_b:i_b + 200])
+        for i_d in range(0, len(old_v_ids), 200):
+            client.table("vocab").delete().in_("id", old_v_ids[i_d:i_d + 200]).execute()
 
-    # 2. Grammar
+    # 2. Grammar (упаковываем Крио-метаданные в due_date + защита от затирания)
     g_base = {r["rule"]: r for r in tb["grammar_base"].to_dict("records")}
     g_rows = []
     for r in tb["grammar_pool"].to_dict("records"):
@@ -1664,13 +1962,15 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
             "last_review": str(r.get("last", "")),
             "weight": round(float(r.get("weight", 1.0)), 1),
             "streak": int(r.get("streak", 0)),
-            "due_date": str(r.get("due_date", "")),
+            "due_date": pack_cryo_due(r),
             "star_days": int(r.get("star_days", 5)),
         })
-    # Защита от затирания: сохраняем любые новые карточки из облака, которых ещё нет в этой вкладке
+    # Защита от затирания + INSERT-FIRST -> DELETE old_ids
+    old_g_ids = []
     try:
         local_g_rules = {row["rule"] for row in g_rows}
-        cloud_g_now = client.table("grammar").select("*").eq("lang", lid).execute().data or []
+        cloud_g_now = _fetch_cloud_rows(client, "grammar", lid)
+        old_g_ids = [cr["id"] for cr in cloud_g_now if cr.get("id") is not None]
         for cr in cloud_g_now:
             if cr.get("rule") and cr["rule"] not in local_g_rules:
                 local_g_rules.add(cr["rule"])
@@ -1687,9 +1987,11 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
                 })
     except Exception:
         pass
-    client.table("grammar").delete().eq("lang", lid).execute()
     if g_rows:
-        _safe_cloud_insert(client, "grammar", g_rows)
+        for i_b in range(0, len(g_rows), 200):
+            _safe_cloud_insert(client, "grammar", g_rows[i_b:i_b + 200])
+        for i_d in range(0, len(old_g_ids), 200):
+            client.table("grammar").delete().in_("id", old_g_ids[i_d:i_d + 200]).execute()
 
     # 3. Stack (legacy fallback: если таблица stack в Supabase удалена, игнорируем)
     try:
@@ -2338,37 +2640,8 @@ def rev_word(n):
 
 
 def do_reveal(rkey, val, kind=None):
+    """Безопасное открытие ответа/шпаргалки: 0 штрафов, не сбрасывает streak и не трогает Главный интервал."""
     st.session_state[rkey] = val
-    if kind:
-        lang = L()
-        cfg = POOLS.get(kind)
-        if cfg and cfg["pool"] in lang["tables"]:
-            pool = lang["tables"][cfg["pool"]].copy()
-            if not pool.empty:
-                name_col = cfg["name"]
-                if name_col in pool.columns and val in pool[name_col].values:
-                    matches = pool.index[pool[name_col] == val].tolist()
-                    i = matches[0] if matches else pool.index[0]
-                else:
-                    i = pool.index[0]
-                cur_t = str(pool.at[i, "type"])
-                if cur_t == "Старичок":
-                    # «Старичок» подсмотрел перевод: оступился!
-                    # Переходит в «Повторяем», коэфф падает на 0.2, интервал откатывается на 1 шаг назад
-                    cur_w = float(pool.at[i, "weight"]) if "weight" in pool and pd.notna(pool.at[i, "weight"]) else 1.0
-                    cur_days = int(pool.at[i, "star_days"]) if "star_days" in pool and pd.notna(pool.at[i, "star_days"]) and int(pool.at[i, "star_days"]) > 0 else 5
-                    new_w = max(0.5, round(cur_w - 0.2, 1))
-                    pool.at[i, "weight"] = new_w
-                    prev_days = max(5, cur_days // 2)
-                    pool.at[i, "star_days"] = prev_days
-                    if "due_date" in pool.columns:
-                        pool.at[i, "due_date"] = ""
-                    pool.at[i, "type"] = "Повторяем"
-                # Для всех типов: подглядывание сбрасывает серию в 0
-                if "streak" in pool.columns:
-                    pool.at[i, "streak"] = 0
-                lang["tables"][cfg["pool"]] = pool
-                save_state()
 
 
 def do_grade(kind, level, rkey, card_name=None):
@@ -2403,39 +2676,47 @@ def render_card(kind, compact=False):
             # Отмеченные вручную темы (сохраняются в data.json)
             checked_packs = set(int(x) for x in (lang.get("checked_packs") or []) if str(x).isdigit())
 
-            # Статистика по всем 27 пакам для чекбоксов/галочек
+            # Статистика по всем пакам для чекбоксов/галочек (Замороженные НЕ снимают ✅!)
             pack_stats = {}
             done_packs_cnt = 0
             for pid in sorted(PACK_TITLES.keys()):
                 p_mask = pool["pack_id"] == pid
                 p_tot = int(p_mask.sum())
                 p_stars = int((p_mask & (pool["type"] == "Старичок")).sum())
+                p_frozen = int((p_mask & (pool["type"] == "Заморожена")).sum())
+                p_mastered = p_stars + p_frozen
                 p_revs = int((p_mask & (pool["reviews"] > 0)).sum())
-                is_done = (p_stars == p_tot and p_tot > 0)
+                is_done = (p_mastered == p_tot and p_tot > 0)
                 if is_done:
                     done_packs_cnt += 1
                 pack_stats[pid] = {
                     "total": p_tot,
                     "stars": p_stars,
+                    "frozen": p_frozen,
+                    "mastered": p_mastered,
                     "revs": p_revs,
                     "done": is_done
                 }
 
             tot_all = len(pool)
+            tot_frozen = int((pool["type"] == "Заморожена").sum())
             tot_stars = int((pool["type"] == "Старичок").sum())
+            tot_mastered = tot_stars + tot_frozen
 
             def format_pack_option(opt_id):
                 if opt_id == 0:
-                    icon = "✅" if (tot_stars == tot_all and tot_all > 0) else "🌟"
-                    return f"{icon} Все темы (выучено: {tot_stars}/{tot_all} · тем: {done_packs_cnt}/{len(PACK_TITLES)} ✅)"
-                st_info = pack_stats.get(opt_id, {"total": 0, "stars": 0, "revs": 0, "done": False})
+                    icon = "✅" if (tot_mastered == tot_all and tot_all > 0) else "🌟"
+                    cryo_sfx = f" · ❄️ {tot_frozen}" if tot_frozen > 0 else ""
+                    return f"{icon} Все темы (выучено: {tot_mastered}/{tot_all}{cryo_sfx} · тем: {done_packs_cnt}/{len(PACK_TITLES)} ✅)"
+                st_info = pack_stats.get(opt_id, {"total": 0, "stars": 0, "frozen": 0, "mastered": 0, "revs": 0, "done": False})
                 p_title = PACK_TITLES[opt_id]
                 chk_mark = "☑️ " if opt_id in checked_packs else ""
+                frz_sfx = f" · ❄️ {st_info['frozen']}" if st_info["frozen"] > 0 else ""
                 if st_info["done"]:
-                    return f"{chk_mark}✅ {p_title} (готово {st_info['stars']}/{st_info['total']})"
-                elif st_info["stars"] > 0 or st_info["revs"] > 0:
-                    prog_num = max(st_info["stars"], st_info["revs"])
-                    return f"{chk_mark}🟡 {p_title} ({prog_num}/{st_info['total']})"
+                    return f"{chk_mark}✅ {p_title} (готово {st_info['mastered']}/{st_info['total']}{frz_sfx})"
+                elif st_info["mastered"] > 0 or st_info["revs"] > 0:
+                    prog_num = max(st_info["mastered"], st_info["revs"])
+                    return f"{chk_mark}🟡 {p_title} ({prog_num}/{st_info['total']}{frz_sfx})"
                 else:
                     return f"{chk_mark}⚪ {p_title} (0/{st_info['total']})"
 
@@ -2451,7 +2732,7 @@ def render_card(kind, compact=False):
                 cur_mode = "🎯 По темам (Снайпер)"
                 st.session_state["gram_order_mode"] = cur_mode
 
-            status_modes = ["🌐 Все", "🆕 Новые", "🔁 Пройденные", "☑️ Отмеченные"]
+            status_modes = ["🌐 Все", "🆕 Новые", "🔁 Пройденные", "❄️ Криокамера", "☑️ Отмеченные"]
             cur_status = st.session_state.get("gram_status_filter", "🌐 Все")
             if cur_status not in status_modes:
                 cur_status = "🌐 Все"
@@ -2467,7 +2748,7 @@ def render_card(kind, compact=False):
                         format_func=format_pack_option,
                         key=f"gram_pack_select_{cur}",
                         label_visibility="collapsed",
-                        help="Выбери блок грамматики (✅ — тема пройдена полностью, 🟡 — в процессе, ⚪ — ещё не начата, ☑️ — отмечена тобой)"
+                        help="Выбери блок грамматики (✅ — тема пройдена полностью, ❄️ — есть карточки на разморозке, 🟡 — в процессе, ⚪ — ещё не начата)"
                     )
                     if sel_pack_id != cur_pack_id:
                         st.session_state["gram_selected_pack_id"] = sel_pack_id
@@ -2492,24 +2773,26 @@ def render_card(kind, compact=False):
                     "Фильтр карточек",
                     status_modes,
                     index=status_modes.index(cur_status),
+                    format_func=lambda s: f"❄️ Криокамера ({tot_frozen})" if s == "❄️ Криокамера" else s,
                     horizontal=True,
                     key=f"gram_status_select_{cur}",
                     label_visibility="collapsed",
-                    help="🌐 Все — вся тема · 🆕 Новые — ещё не открывал · 🔁 Пройденные — уже повторял · ☑️ Отмеченные — только темы с твоей галочкой в чеклисте"
+                    help="🌐 Все — вся тема · 🆕 Новые — ещё не открывал · 🔁 Пройденные — уже повторял · ❄️ Криокамера — карточки на оттаивании · ☑️ Отмеченные — твои темы в чеклисте"
                 )
                 if sel_status != cur_status:
                     st.session_state["gram_status_filter"] = sel_status
                     st.rerun()
 
-            # Интерактивный чеклист-карта всех 27 тем с живыми чекбоксами
+            # Интерактивный чеклист-карта всех тем с живыми чекбоксами
             auto_expand_chk = (cur_status == "☑️ Отмеченные" and len(checked_packs) == 0)
-            exp_title = f"🗺️ Чеклист тем: ✅ {done_packs_cnt}/{len(PACK_TITLES)} освоено · ☑️ {len(checked_packs)} отмечено"
+            cryo_exp = f" · ❄️ {tot_frozen} в крио" if tot_frozen > 0 else ""
+            exp_title = f"🗺️ Чеклист тем: ✅ {done_packs_cnt}/{len(PACK_TITLES)} освоено{cryo_exp} · ☑️ {len(checked_packs)} отмечено"
             with st.expander(exp_title, expanded=auto_expand_chk):
                 pct_done = int(round((done_packs_cnt / len(PACK_TITLES)) * 100)) if PACK_TITLES else 0
                 st.progress(pct_done / 100.0)
                 c_q1, c_q2 = st.columns(2)
                 if c_q1.button("☑️ Отметить все начатые", key=f"chk_started_{cur}", use_container_width=True):
-                    started = [pid for pid, st_i in pack_stats.items() if st_i["revs"] > 0 or st_i["stars"] > 0]
+                    started = [pid for pid, st_i in pack_stats.items() if st_i["revs"] > 0 or st_i["mastered"] > 0]
                     lang["checked_packs"] = sorted(started)
                     save_state()
                     st.rerun()
@@ -2525,12 +2808,13 @@ def render_card(kind, compact=False):
                 new_checked = set(checked_packs)
                 for idx, pid in enumerate(p_items):
                     col = c_map1 if idx < half else c_map2
-                    st_info = pack_stats.get(pid, {"total": 0, "stars": 0, "revs": 0, "done": False})
-                    icon = "✅" if st_info["done"] else ("🟡" if (st_info["stars"] > 0 or st_info["revs"] > 0) else "⚪")
+                    st_info = pack_stats.get(pid, {"total": 0, "stars": 0, "frozen": 0, "mastered": 0, "revs": 0, "done": False})
+                    icon = "✅" if st_info["done"] else ("🟡" if (st_info["mastered"] > 0 or st_info["revs"] > 0) else "⚪")
                     p_name = PACK_TITLES[pid]
-                    prog_str = f"{st_info['stars']}/{st_info['total']}" if st_info["done"] else f"{max(st_info['stars'], st_info['revs'])}/{st_info['total']}"
+                    prog_str = f"{st_info['mastered']}/{st_info['total']}" if st_info["done"] else f"{max(st_info['mastered'], st_info['revs'])}/{st_info['total']}"
+                    frz_mark = f" · ❄️ {st_info['frozen']}" if st_info["frozen"] > 0 else ""
                     is_chk = col.checkbox(
-                        f"{icon} {p_name} ({prog_str})",
+                        f"{icon} {p_name} ({prog_str}{frz_mark})",
                         value=(pid in checked_packs),
                         key=f"gram_chk_{cur}_{pid}",
                     )
@@ -2559,6 +2843,8 @@ def render_card(kind, compact=False):
                     pool = pool[pool["reviews"] == 0]
                 elif cur_status == "🔁 Пройденные":
                     pool = pool[pool["reviews"] > 0]
+                elif cur_status == "❄️ Криокамера":
+                    pool = pool[pool["type"] == "Заморожена"]
 
             # 4) Применяем сортировку «Снайпер по блокам»
             if cur_mode == "🎯 По темам (Снайпер)" and not pool.empty:
@@ -2571,35 +2857,61 @@ def render_card(kind, compact=False):
             if cur_topic != "🌟 Все темы" and not pool.empty:
                 topic_total = len(pool)
                 topic_stars = int((pool["type"] == "Старичок").sum())
+                topic_frozen = int((pool["type"] == "Заморожена").sum())
+                topic_mastered = topic_stars + topic_frozen
                 topic_grads = int((pool["type"] == "Выпускник").sum())
-                topic_reps = int((pool["type"] == "Повторяем").sum())
-                topic_pct = int(round((topic_stars / topic_total) * 100)) if topic_total > 0 else 0
+                topic_pct = int(round((topic_mastered / topic_total) * 100)) if topic_total > 0 else 0
                 st.markdown(
                     f'<div style="margin:4px 0 8px 0;padding:6px 10px;background:rgba(46,125,50,0.08);border:1px solid rgba(46,125,50,0.25);border-radius:8px;'
                     f'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">'
                     f'<span style="font-weight:700;font-size:13px;color:#1b5e20;">🎯 {esc(cur_topic)}</span>'
                     f'<span style="font-size:12px;font-weight:600;color:#2e7d32;">'
-                    f'Освоено: <b>{topic_stars}/{topic_total}</b> ({topic_pct}%) · 🟡 {topic_grads} · 🟠 {topic_reps} · 🔵 {topic_stars}'
+                    f'Освоено: <b>{topic_mastered}/{topic_total}</b> ({topic_pct}%) · 🟡 {topic_grads} · ❄️ {topic_frozen} · 🔵 {topic_stars}'
                     f'</span></div>',
                     unsafe_allow_html=True
                 )
-                if topic_stars == topic_total and topic_total > 0:
+                if topic_mastered == topic_total and topic_total > 0 and cur_status != "❄️ Криокамера":
                     cur_pid = int(pool["pack_id"].iloc[0]) if "pack_id" in pool.columns else 1
                     next_pid = cur_pid + 1 if cur_pid < max(PACK_TITLES.keys()) else 1
                     next_topic = PACK_TITLES.get(next_pid, "🌟 Все темы")
                     c_win1, c_win2 = st.columns([1.6, 1.4], vertical_alignment="center")
                     with c_win1:
-                        st.success(f"🏆 Тема полностью освоена! Все {topic_total} карточек выучены на отлично.")
+                        if topic_frozen > 0:
+                            st.success(f"🏆 Тема освоена ({topic_total}/{topic_total})! ❄️ В криокамере: {topic_frozen} на лёгкой разморозке.")
+                        else:
+                            st.success(f"🏆 Тема полностью освоена! Все {topic_total} карточек выучены на отлично.")
                     with c_win2:
                         if st.button(f"👉 Следующая тема: {next_topic}", key=f"next_topic_btn_{cur}", use_container_width=True):
                             st.session_state["gram_selected_pack_id"] = next_pid
                             st.session_state["gram_topic_filter"] = next_topic
                             st.rerun()
+        else:
+            # Для словаря (vocab / vocab_rev): быстрый фильтр «❄️ Криокамера (N)» при наличии замороженных карточек
+            v_frozen_cnt = int((pool["type"] == "Заморожена").sum()) if not pool.empty else 0
+            v_cryo_key = f"vocab_cryo_only_{cur}_{kind}"
+            if v_frozen_cnt > 0 or st.session_state.get(v_cryo_key, False):
+                only_cryo = st.toggle(
+                    f"❄️ Только Криокамера ({v_frozen_cnt})",
+                    key=v_cryo_key,
+                    help="Показать только замороженные слова, ждущие разморозки"
+                )
+                if only_cryo:
+                    pool = pool[pool["type"] == "Заморожена"]
 
         if pool.empty:
             st.caption(cfg["caption"])
             g_stat = st.session_state.get("gram_status_filter", "🌐 Все")
-            if kind == "grammar" and g_stat == "☑️ Отмеченные":
+            if is_vocab and st.session_state.get(f"vocab_cryo_only_{cur}_{kind}", False):
+                st.success("🔥 Криокамера словаря пуста! Все слова разморожены и активны.")
+                if st.button("📘 Вернуться ко всем словам", key=f"reset_vcryo_{cur}_{kind}"):
+                    st.session_state[f"vocab_cryo_only_{cur}_{kind}"] = False
+                    st.rerun()
+            elif kind == "grammar" and g_stat == "❄️ Криокамера":
+                st.success("🔥 Криокамера пуста! Все карточки разморожены и в отличной форме.")
+                if st.button("🌐 Показать все карточки", key=f"reset_stat_cryo_{cur}"):
+                    st.session_state["gram_status_filter"] = "🌐 Все"
+                    st.rerun()
+            elif kind == "grammar" and g_stat == "☑️ Отмеченные":
                 st.info("👆 Отметь галочками нужные темы в «🗺️ Чеклист тем» выше — и здесь будут крутиться только они!")
                 if st.button("🌐 Показать все карточки", key=f"reset_stat_chk_{cur}"):
                     st.session_state["gram_status_filter"] = "🌐 Все"
@@ -2638,12 +2950,16 @@ def render_card(kind, compact=False):
 
         cur_type = str(top["type"])
         is_star = cur_type == "Старичок"
-        is_repeat = cur_type == "Повторяем"
-        streak = int(top.get("streak", 0)) if "streak" in top and pd.notna(top.get("streak")) else (3 if is_star else 0)
+        is_frozen = cur_type == "Заморожена"
+        streak = int(top.get("streak", 0)) if "streak" in top and pd.notna(top.get("streak")) else (3 if (is_star or is_frozen) else 0)
         due_str = str(top.get("due_date", "")).strip()
         star_days = int(top.get("star_days", 5)) if "star_days" in top and pd.notna(top.get("star_days")) and int(top.get("star_days", 0)) > 0 else 5
         weight = float(top.get("weight", 1.0)) if "weight" in top and pd.notna(top.get("weight")) else 1.0
         weight_str = f"x{weight:.1f}"
+        thaw_prog = int(top.get("thaw_progress", 0)) if "thaw_progress" in top and pd.notna(top.get("thaw_progress")) else 0
+        thaw_int = int(top.get("thaw_interval", 1)) if "thaw_interval" in top and pd.notna(top.get("thaw_interval")) and int(top.get("thaw_interval", 0)) > 0 else 1
+        thaw_coeff = float(top.get("thaw_coeff", 1.0)) if "thaw_coeff" in top and pd.notna(top.get("thaw_coeff")) else 1.0
+        next_thaw_str = str(top.get("next_thaw_date", "")).strip() if "next_thaw_date" in top and pd.notna(top.get("next_thaw_date")) else ""
 
         today = date.today()
         is_due = False
@@ -2658,6 +2974,17 @@ def render_card(kind, compact=False):
         else:
             is_due = True
 
+        is_thaw_due = True
+        thaw_days_rem = 0
+        if is_frozen and next_thaw_str:
+            try:
+                td = date.fromisoformat(next_thaw_str)
+                thaw_days_rem = (td - today).days
+                is_thaw_due = thaw_days_rem <= 0
+            except ValueError:
+                is_thaw_due = True
+
+        cryo_bar_html = ""
         if is_star:
             if is_due:
                 if days_rem < 0:
@@ -2666,33 +2993,55 @@ def render_card(kind, compact=False):
                     type_title = "🔵 Выучено (Старичок) · 🔔 Пора проверить!"
                 nxt_w = min(2.5, round(weight + 0.1, 1))
                 nxt_est = max(star_days + 2, int(round(star_days * max(1.4, round(2.0 * nxt_w, 2)))))
-                type_desc = f"Срок повторения наступил! Нажмите «Легко», чтобы подтвердить (коэфф: +0.1 → x{nxt_w:.1f}, интервал вырастет с {star_days} до {nxt_est} дн). При ошибке карточка перейдет в «Повторяем»."
+                type_desc = f"Срок повторения наступил! 🟢 «Легко» → коэфф x{nxt_w:.1f}, Главный интервал вырастет {star_days} → {nxt_est} дн. 🟡 «Норм» → лёгкий иней ❄️ 50%. 🔴 «Сложно» → Криокамера 🧊 0% (Главный интервал {star_days} дн НЕ сгорает!)."
             else:
                 type_title = f"🔵 Выучено (Старичок) · 📅 Через {days_rem} дн ({due_str})"
-                type_desc = f"Карточка активна в общей колоде. Нажмите «Легко» / «Норм» / «Сложно» для тренировки в очереди. Плановая проверка наступит {due_str}."
-        elif is_repeat:
-            type_title = f"🟠 Повторяем ({streak}/3)" if streak > 0 else "🟠 Повторяем (0/3)"
-            type_desc = f"Бывший «Старичок» на восстановлении памяти. Серия «Легко»: {streak} из 3 (нужно 3 «Легко» подряд, чтобы вернуть статус. Коэфф. x{weight:.1f} зафиксирован и вырастет в день повторения)."
+                type_desc = f"Карточка активна в общей колоде. Главный интервал ({star_days} дн) в безопасности. Плановая проверка: {due_str}."
+        elif is_frozen:
+            if is_thaw_due:
+                type_title = f"❄️ Криокамера ({thaw_prog}%) · 🔔 Пора прогреть!"
+                type_desc = f"Наступил день проверки оттаивания! 🟢 «Легко» → +25% (на 100% вернёт Старичка). 🟡 «Норм» → остаётся {thaw_prog}%. 🔴 «Сложно» → -25%. Главный интервал ({star_days} дн) сохранён в сейфе на паузе!"
+                thaw_hint = "🔔 День прогрева: 🟢 +25% · 🟡 на месте · 🔴 -25%"
+            else:
+                type_title = f"❄️ Криокамера ({thaw_prog}%) · 📅 Прогрев через {thaw_days_rem} дн ({next_thaw_str})"
+                type_desc = f"Главный интервал ({star_days} дн) в сейфе на паузе. До {next_thaw_str} можно спокойно повторять — термометр оттаивания не трогается."
+                thaw_hint = f"⏸️ До {next_thaw_str} термометр на паузе (можно повторять спокойно)"
+            cryo_bar_html = (
+                f'<div style="margin:6px 0 6px 0;padding:7px 10px;background:rgba(0,172,193,0.10);'
+                f'border:1px solid rgba(0,172,193,0.35);border-radius:8px;">'
+                f'<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700;color:#006064;margin-bottom:4px;flex-wrap:wrap;gap:4px;">'
+                f'<span>🌡️ Оттаивание: <b>{thaw_prog}%</b> → 🔥 100% <small style="opacity:0.75;">(шаг {thaw_int} дн · x{thaw_coeff:.1f})</small></span>'
+                f'<span style="background:rgba(30,136,229,0.14);color:#1565c0;padding:1px 7px;border-radius:6px;font-size:11px;">🏆 Сейф: {star_days} дн на паузе</span>'
+                f'</div>'
+                f'<div style="height:7px;background:rgba(0,96,100,0.14);border-radius:999px;overflow:hidden;">'
+                f'<div style="width:{thaw_prog}%;height:100%;background:linear-gradient(90deg,#00acc1 0%,#26c6da 50%,#ff9800 100%);border-radius:999px;transition:width .35s ease;"></div>'
+                f'</div>'
+                f'<div style="font-size:11px;color:#006064;opacity:0.85;margin-top:4px;">{esc(thaw_hint)}</div>'
+                f'</div>'
+            )
         else:
-            type_title = f"🟡 Учим ({streak}/3)" if streak > 0 else "🟡 Учим (Выпускник)"
-            type_desc = f"Карточка в активном изучении. Серия «Легко»: {streak} из 3 (нужно 3 «Легко» подряд, чтобы стать «Старичком» и получить первый интервал)."
+            type_title = f"🟡 Учим ({streak}/3)" if streak > 0 else "🟡 Учим (Новичок)"
+            type_desc = f"Карточка в активном изучении ({streak}/3). 🟢 Легко = +1 · 🟡 Норм = стоит на месте · 🔴 Сложно = -1. Просмотр ответа ничего не сбрасывает!"
 
         grads = int((pool["type"] == "Выпускник").sum())
-        reps = int((pool["type"] == "Повторяем").sum())
+        cryo_cnt = int((pool["type"] == "Заморожена").sum())
 
         today_s = date.today().isoformat()
         pool_due = pool["due_date"].fillna("").astype(str).str.strip() if "due_date" in pool.columns else pd.Series([""] * len(pool))
+        pool_thaw = pool["next_thaw_date"].fillna("").astype(str).str.strip() if "next_thaw_date" in pool.columns else pd.Series([""] * len(pool))
 
-        # Разделяем Старичков: созревшие к проверке сегодня vs активные в колоде
+        # Разделяем Старичков и Криокамеру: созревшие к проверке сегодня vs активные в колоде
         is_star_mask = pool["type"] == "Старичок"
+        is_cryo_mask = pool["type"] == "Заморожена"
         is_due_mask = is_star_mask & ((pool_due == "") | (pool_due <= today_s))
+        is_due_cryo_mask = is_cryo_mask & ((pool_thaw == "") | (pool_thaw <= today_s))
         is_deck_mask = is_star_mask & (pool_due > today_s)
 
-        due_stars = int(is_due_mask.sum())
+        due_stars = int(is_due_mask.sum()) + int(is_due_cryo_mask.sum())
         deck_stars = int(is_deck_mask.sum())
 
         # Активная очередь на сегодня: те, кому нужно уделить внимание прямо сейчас
-        active_today = grads + reps + due_stars
+        active_today = grads + due_stars
         total_all = len(pool)
 
         unit_word = "слово" if is_vocab else "правило"
@@ -2730,19 +3079,19 @@ def render_card(kind, compact=False):
             f'⏭️ <b style="opacity:0.9;">Дальше:</b> '
             f'<span style="opacity:0.85;">{esc(nxt_clean)}</span></div>'
         ) if nxt else ""
-        streak_badge = f"{streak}/3 (выучено)" if is_star else f"{streak}/3"
+        streak_badge = f"{streak}/3 (выучено)" if is_star else (f"❄️ {thaw_prog}% (сейф {star_days} дн)" if is_frozen else f"{streak}/3")
         if is_star:
             status_badge = "🔔 Пора проверить!" if is_due else f"📅 Интервал: {star_days} дн (до {due_str})"
-        elif is_repeat:
-            status_badge = f"Восстановление: {streak}/3"
+        elif is_frozen:
+            status_badge = f"🔔 Пора прогреть ({thaw_prog}%)" if is_thaw_due else f"❄️ Прогрев {next_thaw_str} ({thaw_prog}%)"
         else:
             status_badge = f"Изучение: {streak}/3"
 
         queue_counts = []
         if grads > 0:
             queue_counts.append(f"🟡 На изучении: {grads}")
-        if reps > 0:
-            queue_counts.append(f"🟠 Повторяем: {reps}")
+        if cryo_cnt > 0:
+            queue_counts.append(f"❄️ Криокамера: {cryo_cnt}")
         if due_stars > 0:
             queue_counts.append(f"🔔 Пора проверить: {due_stars}")
         if deck_stars > 0:
@@ -2865,6 +3214,7 @@ def render_card(kind, compact=False):
             f'<div class="c" style="background:{ts["bg"]};border-left:7px solid {ts["border"]};border-radius:12px;'
             f'padding:12px 14px;color:#1f1f1f;box-shadow:0 1px 3px rgba(0,0,0,0.12);margin-bottom:6px;">'
             f'{topbar_html}'
+            f'{cryo_bar_html}'
             f'{task_badge_html}'
             f'<div style="font-size:clamp(18px,5.5vw,{size}px);font-weight:800;line-height:1.25;color:#1f1f1f;margin-top:4px;overflow-wrap:anywhere">'
             f'{esc(display_prompt)} <span style="font-size:15px;opacity:0.55;">🔊</span></div>'
@@ -2919,8 +3269,8 @@ def render_card(kind, compact=False):
         queue_chips = []
         if grads > 0:
             queue_chips.append(f'<span style="background:rgba(251,140,0,0.18);color:#ff9800;padding:2px 8px;border-radius:6px;font-weight:700;font-size:11.5px;">🟡 На изучении: {grads}</span>')
-        if reps > 0:
-            queue_chips.append(f'<span style="background:rgba(245,124,0,0.18);color:#f57c00;padding:2px 8px;border-radius:6px;font-weight:700;font-size:11.5px;">🟠 Повторяем: {reps}</span>')
+        if cryo_cnt > 0:
+            queue_chips.append(f'<span style="background:rgba(0,172,193,0.18);color:#00acc1;padding:2px 8px;border-radius:6px;font-weight:700;font-size:11.5px;">❄️ Криокамера: {cryo_cnt}</span>')
         if due_stars > 0:
             queue_chips.append(f'<span style="background:rgba(239,83,80,0.18);color:#ef5350;padding:2px 8px;border-radius:6px;font-weight:700;font-size:11.5px;">🔔 Пора проверить: {due_stars}</span>')
         if deck_stars > 0:
@@ -3443,18 +3793,24 @@ def render_dashboard_stats(vp, vr, gp):
 
     v_total = len(vp)
     vp_grad = int((vp["type"] == "Выпускник").sum()) if not vp.empty else 0
-    vp_star = int((vp["type"] == "Старичок").sum()) if not vp.empty else 0
+    vp_cryo = int((vp["type"] == "Заморожена").sum()) if not vp.empty else 0
+    vp_star = int(vp["type"].isin(["Старичок", "Заморожена"]).sum()) if not vp.empty else 0
     vp_pct = int(round((vp_star / v_total) * 100)) if v_total > 0 else 0
 
     vr_total = len(vr)
     vr_grad = int((vr["type"] == "Выпускник").sum()) if not vr.empty else 0
-    vr_star = int((vr["type"] == "Старичок").sum()) if not vr.empty else 0
+    vr_cryo = int((vr["type"] == "Заморожена").sum()) if not vr.empty else 0
+    vr_star = int(vr["type"].isin(["Старичок", "Заморожена"]).sum()) if not vr.empty else 0
     vr_pct = int(round((vr_star / vr_total) * 100)) if vr_total > 0 else 0
 
     g_total = len(gp)
     gp_grad = int((gp["type"] == "Выпускник").sum()) if not gp.empty else 0
-    gp_star = int((gp["type"] == "Старичок").sum()) if not gp.empty else 0
+    gp_cryo = int((gp["type"] == "Заморожена").sum()) if not gp.empty else 0
+    gp_star = int(gp["type"].isin(["Старичок", "Заморожена"]).sum()) if not gp.empty else 0
     gp_pct = int(round((gp_star / g_total) * 100)) if g_total > 0 else 0
+
+    def _cryo_pill(n):
+        return f'<span style="background:rgba(0,172,193,0.16);color:#00838f;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:700;" title="В Криокамере (прогресс сохранён)">❄️ Крио: <b>{n}</b></span>' if n > 0 else ""
 
     html = f"""<div class="zf-stats-grid">
   <div class="zf-stat-card">
@@ -3471,8 +3827,9 @@ def render_dashboard_stats(vp, vr, gp):
     <div class="zf-stat-header"><span>📘 Фронт (Слово → Перевод)</span></div>
     <div class="zf-stat-val">{v_total} <small>слов</small></div>
     <div class="zf-stat-badges">
-      <span class="zf-badge-yellow" title="Карточки в активном изучении / повторении">🟡 Учим: <b>{vp_grad}</b></span>
-      <span class="zf-badge-blue" title="Освоенные слова (оценка «Легко»)">🔵 Выучено: <b>{vp_star}</b></span>
+      <span class="zf-badge-yellow" title="Карточки в активном изучении">🟡 Учим: <b>{vp_grad}</b></span>
+      <span class="zf-badge-blue" title="Освоенные слова (прогресс защищён!)">🔵 Выучено: <b>{vp_star}</b></span>
+      {_cryo_pill(vp_cryo)}
     </div>
     <div class="zf-progress-bar" title="Освоено: {vp_pct}%"><div class="zf-progress-fill" style="width: {vp_pct}%;"></div></div>
     <div class="zf-stat-pct">{vp_pct}% освоено</div>
@@ -3481,8 +3838,9 @@ def render_dashboard_stats(vp, vr, gp):
     <div class="zf-stat-header"><span>🔄 Бек (Перевод → Слово)</span></div>
     <div class="zf-stat-val">{vr_total} <small>слов</small></div>
     <div class="zf-stat-badges">
-      <span class="zf-badge-yellow" title="Карточки в активном изучении / повторении">🟡 Учим: <b>{vr_grad}</b></span>
-      <span class="zf-badge-blue" title="Освоенные слова (оценка «Легко»)">🔵 Выучено: <b>{vr_star}</b></span>
+      <span class="zf-badge-yellow" title="Карточки в активном изучении">🟡 Учим: <b>{vr_grad}</b></span>
+      <span class="zf-badge-blue" title="Освоенные слова (прогресс защищён!)">🔵 Выучено: <b>{vr_star}</b></span>
+      {_cryo_pill(vr_cryo)}
     </div>
     <div class="zf-progress-bar" title="Освоено: {vr_pct}%"><div class="zf-progress-fill" style="width: {vr_pct}%;"></div></div>
     <div class="zf-stat-pct">{vr_pct}% освоено</div>
@@ -3492,16 +3850,18 @@ def render_dashboard_stats(vp, vr, gp):
     <div class="zf-stat-val">{g_total} <small>правил</small></div>
     <div class="zf-stat-badges">
       <span class="zf-badge-yellow" title="Правила на изучении">🟡 Учим: <b>{gp_grad}</b></span>
-      <span class="zf-badge-blue" title="Освоенные правила (оценка «Легко»)">🔵 Выучено: <b>{gp_star}</b></span>
+      <span class="zf-badge-blue" title="Освоенные правила (прогресс защищён!)">🔵 Выучено: <b>{gp_star}</b></span>
+      {_cryo_pill(gp_cryo)}
     </div>
     <div class="zf-progress-bar" title="Освоено: {gp_pct}%"><div class="zf-progress-fill" style="width: {gp_pct}%;"></div></div>
     <div class="zf-stat-pct">{gp_pct}% освоено</div>
   </div>
 </div>
 <div class="zf-stats-legend">
-  💡 <b>Как читать статусы:</b> 
-  <span class="zf-badge-yellow" style="padding:1px 6px;">🟡 Учим</span> («Выпускники») — новые карточки и слова на этапе повторения · 
-  <span class="zf-badge-blue" style="padding:1px 6px;">🔵 Выучено</span> («Старички») — карточки, перешедшие в долговременную память (оценка «Легко»)
+  💡 <b>Как читать статусы:</b>
+  <span class="zf-badge-yellow" style="padding:1px 6px;">🟡 Учим</span> — новые карточки (3 «Легко» до Старичка) ·
+  <span class="zf-badge-blue" style="padding:1px 6px;">🔵 Выучено</span> — «Старички» с несгораемым Главным интервалом ·
+  <span style="background:rgba(0,172,193,0.16);color:#00838f;padding:1px 6px;border-radius:6px;font-weight:700;">❄️ Криокамера</span> — выученные карточки на бережной разморозке (прогресс в сейфе!)
 </div>"""
     st.markdown(html, unsafe_allow_html=True)
 
@@ -3611,17 +3971,18 @@ def pool_tab(kind):
     pool = T(pool_key)
 
     grads_n = int((pool["type"] == "Выпускник").sum())
-    reps_n = int((pool["type"] == "Повторяем").sum())
+    cryo_n = int((pool["type"] == "Заморожена").sum())
     today_s = date.today().isoformat()
     pool_due = pool["due_date"].fillna("").astype(str).str.strip() if "due_date" in pool.columns else pd.Series([""] * len(pool))
-    due_n = int(((pool["type"] == "Старичок") & ((pool_due == "") | (pool_due <= today_s))).sum())
+    pool_thaw = pool["next_thaw_date"].fillna("").astype(str).str.strip() if "next_thaw_date" in pool.columns else pd.Series([""] * len(pool))
+    due_n = int(((pool["type"] == "Старичок") & ((pool_due == "") | (pool_due <= today_s))).sum()) + int(((pool["type"] == "Заморожена") & ((pool_thaw == "") | (pool_thaw <= today_s))).sum())
     deck_n = int(((pool["type"] == "Старичок") & (pool_due > today_s)).sum())
 
     labels.update({"weight": "Коэфф", "streak": "Серия", "due_date": "Срок проверки", "star_days": "Шаг (дн)"})
 
     stats_parts = [f"Всего в очереди: **{len(pool)}**"]
     if grads_n > 0: stats_parts.append(f"🟡 Учим: **{grads_n}**")
-    if reps_n > 0: stats_parts.append(f"🟠 Повторяем: **{reps_n}**")
+    if cryo_n > 0: stats_parts.append(f"❄️ Криокамера: **{cryo_n}**")
     if due_n > 0: stats_parts.append(f"🔔 К проверке: **{due_n}**")
     if deck_n > 0: stats_parts.append(f"🔵 В колоде: **{deck_n}**")
     stats_parts.append(f"Всего повторов: **{int(pool['reviews'].sum())}**")
@@ -3735,9 +4096,13 @@ def pool_tab(kind):
                     new_pool["reviews"] = pd.to_numeric(edited_p["reviews"], errors="coerce").fillna(0).astype(int).values
                     if "streak" in new_pool.columns:
                         new_pool.loc[(new_pool["type"] == "Старичок") & (new_pool["streak"] < 3), "streak"] = 3
-                        new_pool.loc[(new_pool["type"] != "Старичок") & (new_pool["streak"] >= 3), "streak"] = 0
+                        new_pool.loc[(new_pool["type"] == "Выпускник") & (new_pool["streak"] >= 3), "streak"] = 0
+                    if "is_frozen" in new_pool.columns:
+                        new_pool["is_frozen"] = new_pool["type"] == "Заморожена"
+                        new_pool.loc[new_pool["type"] != "Заморожена", "next_thaw_date"] = ""
+                        new_pool.loc[(new_pool["type"] == "Заморожена") & (new_pool["next_thaw_date"] == ""), "next_thaw_date"] = today_str()
                     if "due_date" in new_pool.columns:
-                        new_pool.loc[new_pool["type"] != "Старичок", "due_date"] = ""
+                        new_pool.loc[new_pool["type"] == "Выпускник", "due_date"] = ""
                     set_T(pool_key, reorder(new_pool))
                     save_state()
                     push_cloud_async()

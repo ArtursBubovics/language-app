@@ -43,6 +43,7 @@ from project import (
     grade_item, apply_import,
     _has_sep, _split_line, detect_separator, parse_pasted,
     pack_stack_row, unpack_stack_row,
+    calc_thaw_interval, pack_cryo_due, unpack_cryo_due, do_reveal,
     format_due_diff, rev_word, esc
 )
 
@@ -217,7 +218,7 @@ class TestQueueAndBottleneck(unittest.TestCase):
         
         reordered = reorder(df)
         top_30 = reordered.head(30)
-        active_in_top_30 = sum(top_30["type"].isin(["Выпускник", "Повторяем"]))
+        active_in_top_30 = sum(top_30["type"] == "Выпускник")
         
         self.assertLessEqual(active_in_top_30, 10, "Активных новичков в ТОП-30 должно быть не более 10")
 
@@ -333,8 +334,8 @@ class TestCardGradingStateMachine(unittest.TestCase):
         self.assertGreaterEqual(row["star_days"], 10)
         self.assertEqual(row["due_date"], (date.today() + timedelta(days=int(row["star_days"]))).isoformat())
 
-    def test_15_exam_failure_demotes_and_penalizes(self):
-        """Ошибка на экзамене: перевод в 'Повторяем', стрик 0, вес -0.2, откат интервала вдвое, очистка due_date."""
+    def test_15_exam_failure_freezes_without_losing_main_interval(self):
+        """Ошибка на экзамене (Сложно): Криокамера (0%), Главный интервал star_days НЕ сгорает!"""
         vp = self.mock_lang["tables"]["vocab_pool"]
         vp.loc[0, "type"] = "Старичок"
         vp.loc[0, "due_date"] = date.today().isoformat()
@@ -346,31 +347,46 @@ class TestCardGradingStateMachine(unittest.TestCase):
         grade_item("vocab", "hard", lang=self.mock_lang, item_idx=0)
         
         row = self.mock_lang["tables"]["vocab_pool"].iloc[0]
-        self.assertEqual(row["type"], "Повторяем")
-        self.assertEqual(row["streak"], 0)
-        self.assertEqual(row["weight"], 1.0)
-        self.assertEqual(row["star_days"], 5)
-        self.assertEqual(row["due_date"], "")
+        self.assertEqual(row["type"], "Заморожена")
+        self.assertTrue(bool(row["is_frozen"]))
+        self.assertEqual(row["star_days"], 10, "Главный интервал НЕ сгорает!")
+        self.assertEqual(row["weight"], 1.2, "Главный вес НЕ штрафуется!")
+        self.assertEqual(row["thaw_progress"], 0)
+        self.assertEqual(row["thaw_interval"], 1)
+        self.assertEqual(row["next_thaw_date"], (date.today() + timedelta(days=1)).isoformat())
 
-    def test_16_return_from_repeating_restores_star(self):
-        """Возврат из 'Повторяем' после 3 'Легко': восстанавливает 'Старичка' с сохранённого шага."""
+    def test_16_thaw_cycle_restores_star_with_saved_main_interval(self):
+        """Полная разморозка из Криокамеры (0%->25%->50%->75%->100%) возвращает Старичка с сохранённым star_days."""
         vp = self.mock_lang["tables"]["vocab_pool"]
-        vp.loc[0, "type"] = "Повторяем"
-        vp.loc[0, "star_days"] = 8
+        vp.loc[0, "type"] = "Заморожена"
+        vp.loc[0, "is_frozen"] = True
+        vp.loc[0, "star_days"] = 18
         vp.loc[0, "weight"] = 1.1
-        vp.loc[0, "streak"] = 0
+        vp.loc[0, "thaw_progress"] = 0
+        vp.loc[0, "thaw_coeff"] = 1.0
+        vp.loc[0, "next_thaw_date"] = date.today().isoformat()
         self.mock_lang["tables"]["vocab_pool"] = vp
 
-        for _ in range(3):
+        for expected_prog in (25, 50, 75):
             grade_item("vocab", "easy", lang=self.mock_lang, item_idx=0)
-            
+            row = self.mock_lang["tables"]["vocab_pool"].iloc[0]
+            self.assertEqual(row["type"], "Заморожена")
+            self.assertEqual(row["thaw_progress"], expected_prog)
+            # Переводим дату на сегодня, чтобы симулировать наступление следующего дня проверки
+            vp_cur = self.mock_lang["tables"]["vocab_pool"]
+            vp_cur.loc[0, "next_thaw_date"] = date.today().isoformat()
+            self.mock_lang["tables"]["vocab_pool"] = vp_cur
+
+        # 4-е «Легко» -> 100% -> полная разморозка!
+        grade_item("vocab", "easy", lang=self.mock_lang, item_idx=0)
         row = self.mock_lang["tables"]["vocab_pool"].iloc[0]
         self.assertEqual(row["type"], "Старичок")
-        self.assertEqual(row["star_days"], 8, "Интервал восстанавливается с сохранённого шага")
-        self.assertEqual(row["due_date"], (date.today() + timedelta(days=8)).isoformat())
+        self.assertFalse(bool(row["is_frozen"]))
+        self.assertEqual(row["star_days"], 18, "Главный интервал восстанавливается 1 в 1!")
+        self.assertEqual(row["due_date"], (date.today() + timedelta(days=18)).isoformat())
 
-    def test_17_weight_clamping_limits(self):
-        """Коэффициент веса не может опускаться ниже 0.5 или превышать 2.5."""
+    def test_17_weight_and_thaw_coeff_clamping_limits(self):
+        """Коэффициент веса (0.5..2.5) и thaw_coeff (0.5..2.0) не выходят за пределы."""
         vp = self.mock_lang["tables"]["vocab_pool"]
         vp.loc[0, "type"] = "Старичок"
         vp.loc[0, "due_date"] = date.today().isoformat()
@@ -380,12 +396,13 @@ class TestCardGradingStateMachine(unittest.TestCase):
         grade_item("vocab", "easy", lang=self.mock_lang, item_idx=0)
         self.assertEqual(self.mock_lang["tables"]["vocab_pool"].iloc[0]["weight"], 2.5)
 
-        # Тест нижнего предела
+        # Нижний предел thaw_coeff при заморозке
+        vp = self.mock_lang["tables"]["vocab_pool"]
         vp.loc[0, "due_date"] = date.today().isoformat()
-        vp.loc[0, "weight"] = 0.5
+        vp.loc[0, "thaw_coeff"] = 0.5
         self.mock_lang["tables"]["vocab_pool"] = vp
         grade_item("vocab", "hard", lang=self.mock_lang, item_idx=0)
-        self.assertEqual(self.mock_lang["tables"]["vocab_pool"].iloc[0]["weight"], 0.5)
+        self.assertEqual(self.mock_lang["tables"]["vocab_pool"].iloc[0]["thaw_coeff"], 0.5)
 
 
 # =============================================================================
@@ -582,6 +599,183 @@ class TestEndToEndWorkflow(unittest.TestCase):
         re_langs, _ = ingest(saved_dict)
         self.assertIn("es", re_langs)
         self.assertEqual(re_langs["es"]["tables"]["vocab_base"].iloc[0]["word"], "desafío")
+
+
+# =============================================================================
+# 10. ТЕСТЫ КРИОСИСТЕМЫ SRS 2.0 (ДВУХКОНТУРНЫЙ ТЕРМОСТАТ)
+# =============================================================================
+class TestCryosystemSRS2(unittest.TestCase):
+    """Полная проверка Криосистемы: безопасный reveal, +1/0/-1, иней 50%, термостат, миграция и облако."""
+
+    def setUp(self):
+        self.lang = empty_lang("Español", "🇪🇸", "es-ES")
+        vb = pd.DataFrame([{"word": "gato", "translation": "кот", "pron": "", "phrase": "", "phrase_tr": "", "extra": "", "in_stack": False}])
+        vp = pd.DataFrame([{"word": "gato", "type": "Выпускник", "position": 1, "interval": 0, "reviews": 0, "last": "", "weight": 1.0, "streak": 0, "due_date": "", "star_days": 5}])
+        self.lang["tables"]["vocab_base"] = normalize("vocab_base", vb)
+        self.lang["tables"]["vocab_pool"] = normalize("vocab_pool", vp)
+
+    def test_27_safe_do_reveal_zero_penalties(self):
+        """Нажатие 'Посмотреть ответ' (do_reveal) НЕ сбрасывает streak и НЕ штрафует Старичка."""
+        vp = self.lang["tables"]["vocab_pool"]
+        vp.loc[0, "type"] = "Старичок"
+        vp.loc[0, "star_days"] = 25
+        vp.loc[0, "weight"] = 1.4
+        vp.loc[0, "streak"] = 2
+        self.lang["tables"]["vocab_pool"] = vp
+
+        do_reveal("rv_es_vocab", "gato", kind="vocab")
+
+        row = self.lang["tables"]["vocab_pool"].iloc[0]
+        self.assertEqual(row["type"], "Старичок")
+        self.assertEqual(row["star_days"], 25)
+        self.assertEqual(row["weight"], 1.4)
+        self.assertEqual(row["streak"], 2)
+
+    def test_28_novice_unified_buttons_plus1_0_minus1(self):
+        """У новичка: Легко = +1, Норм = 0 (держит 2/3 на месте!), Сложно = -1 (2/3 -> 1/3)."""
+        grade_item("vocab", "easy", lang=self.lang, item_idx=0)
+        grade_item("vocab", "easy", lang=self.lang, item_idx=0)
+        self.assertEqual(self.lang["tables"]["vocab_pool"].iloc[0]["streak"], 2)
+
+        # Норм держит 2/3 на месте!
+        grade_item("vocab", "norm", lang=self.lang, item_idx=0)
+        self.assertEqual(self.lang["tables"]["vocab_pool"].iloc[0]["streak"], 2)
+        self.assertEqual(self.lang["tables"]["vocab_pool"].iloc[0]["type"], "Выпускник")
+
+        # Сложно мягко откатывает -1 (2/3 -> 1/3, не в 0!)
+        grade_item("vocab", "hard", lang=self.lang, item_idx=0)
+        self.assertEqual(self.lang["tables"]["vocab_pool"].iloc[0]["streak"], 1)
+
+        # Ещё два Легко -> 2/3 -> Старичок!
+        grade_item("vocab", "easy", lang=self.lang, item_idx=0)
+        self.assertEqual(self.lang["tables"]["vocab_pool"].iloc[0]["streak"], 2)
+        grade_item("vocab", "easy", lang=self.lang, item_idx=0)
+        self.assertEqual(self.lang["tables"]["vocab_pool"].iloc[0]["type"], "Старичок")
+
+    def test_29_star_exam_norm_gives_light_frost_50(self):
+        """На плановом экзамене Старичка кнопка 'Норм' даёт лёгкий иней (50%) и сохраняет Главный интервал."""
+        vp = self.lang["tables"]["vocab_pool"]
+        vp.loc[0, "type"] = "Старичок"
+        vp.loc[0, "star_days"] = 20
+        vp.loc[0, "weight"] = 1.3
+        vp.loc[0, "due_date"] = date.today().isoformat()
+        self.lang["tables"]["vocab_pool"] = vp
+
+        grade_item("vocab", "norm", lang=self.lang, item_idx=0)
+        row = self.lang["tables"]["vocab_pool"].iloc[0]
+        self.assertEqual(row["type"], "Заморожена")
+        self.assertTrue(bool(row["is_frozen"]))
+        self.assertEqual(row["thaw_progress"], 50)
+        self.assertEqual(row["thaw_interval"], 3)
+        self.assertEqual(row["star_days"], 20, "Главный интервал в сейфе!")
+        self.assertEqual(row["weight"], 1.3)
+
+    def test_30_cryo_before_due_date_does_not_move_thermometer(self):
+        """Пока день проверки оттаивания не наступил (today < next_thaw_date), термометр не меняется."""
+        future = (date.today() + timedelta(days=3)).isoformat()
+        vp = self.lang["tables"]["vocab_pool"]
+        vp.loc[0, "type"] = "Заморожена"
+        vp.loc[0, "is_frozen"] = True
+        vp.loc[0, "star_days"] = 30
+        vp.loc[0, "thaw_progress"] = 50
+        vp.loc[0, "thaw_interval"] = 3
+        vp.loc[0, "next_thaw_date"] = future
+        self.lang["tables"]["vocab_pool"] = vp
+
+        for lvl in ("easy", "norm", "hard"):
+            grade_item("vocab", lvl, lang=self.lang, item_idx=0)
+            row = self.lang["tables"]["vocab_pool"].iloc[0]
+            self.assertEqual(row["type"], "Заморожена")
+            self.assertEqual(row["thaw_progress"], 50)
+            self.assertEqual(row["next_thaw_date"], future)
+            self.assertEqual(row["star_days"], 30)
+
+    def test_31_cryo_thermostat_in_due_day_plus_zero_minus_and_interval_scaling(self):
+        """В день проверки: Легко +25% (интервал растёт), Норм 0% (на месте), Сложно -25% (интервал сжимается)."""
+        vp = self.lang["tables"]["vocab_pool"]
+        vp.loc[0, "type"] = "Заморожена"
+        vp.loc[0, "is_frozen"] = True
+        vp.loc[0, "star_days"] = 30
+        vp.loc[0, "thaw_progress"] = 50
+        vp.loc[0, "thaw_coeff"] = 1.0
+        vp.loc[0, "thaw_interval"] = 3
+        vp.loc[0, "next_thaw_date"] = date.today().isoformat()
+        self.lang["tables"]["vocab_pool"] = vp
+
+        # 1) Легко -> 75%, интервал растёт до >= 5 дн
+        grade_item("vocab", "easy", lang=self.lang, item_idx=0)
+        r1 = self.lang["tables"]["vocab_pool"].iloc[0]
+        self.assertEqual(r1["thaw_progress"], 75)
+        self.assertGreaterEqual(r1["thaw_interval"], 5)
+
+        # 2) Наступил следующий день проверки -> Норм держит 75% на месте!
+        self.lang["tables"]["vocab_pool"].loc[0, "next_thaw_date"] = date.today().isoformat()
+        grade_item("vocab", "norm", lang=self.lang, item_idx=0)
+        r2 = self.lang["tables"]["vocab_pool"].iloc[0]
+        self.assertEqual(r2["thaw_progress"], 75)
+
+        # 3) Наступил день проверки -> Сложно подмерзает 75% -> 50%, интервал сжимается!
+        self.lang["tables"]["vocab_pool"].loc[0, "next_thaw_date"] = date.today().isoformat()
+        grade_item("vocab", "hard", lang=self.lang, item_idx=0)
+        r3 = self.lang["tables"]["vocab_pool"].iloc[0]
+        self.assertEqual(r3["thaw_progress"], 50)
+        self.assertLess(r3["thaw_interval"], r1["thaw_interval"])
+        self.assertEqual(r3["star_days"], 30, "Главный интервал не пострадал!")
+
+        # 4) Два Легко в дни проверки -> 75% -> 100% -> возврат Старичка со star_days = 30!
+        self.lang["tables"]["vocab_pool"].loc[0, "next_thaw_date"] = date.today().isoformat()
+        grade_item("vocab", "easy", lang=self.lang, item_idx=0)
+        self.lang["tables"]["vocab_pool"].loc[0, "next_thaw_date"] = date.today().isoformat()
+        grade_item("vocab", "easy", lang=self.lang, item_idx=0)
+        r4 = self.lang["tables"]["vocab_pool"].iloc[0]
+        self.assertEqual(r4["type"], "Старичок")
+        self.assertFalse(bool(r4["is_frozen"]))
+        self.assertEqual(r4["star_days"], 30)
+        self.assertEqual(r4["due_date"], (date.today() + timedelta(days=30)).isoformat())
+
+    def test_32_legacy_povtoryaem_auto_migration(self):
+        """Legacy-карточки со статусом 'Повторяем' автоматически мигрируют в 'Заморожена' (25%)."""
+        raw = pd.DataFrame([{"word": "perro", "type": "Повторяем", "star_days": 14, "reviews": 5}])
+        norm = normalize("vocab_pool", raw)
+        row = norm.iloc[0]
+        self.assertEqual(row["type"], "Заморожена")
+        self.assertTrue(bool(row["is_frozen"]))
+        self.assertEqual(row["thaw_progress"], 25)
+        self.assertEqual(row["star_days"], 14)
+        self.assertEqual(row["next_thaw_date"], date.today().isoformat())
+
+    def test_33_cryo_cloud_pack_unpack_roundtrip(self):
+        """Упаковка и распаковка Крио-метаданных в due_date сохраняет все 5 полей без потерь."""
+        row = {
+            "type": "Заморожена",
+            "is_frozen": True,
+            "due_date": "2026-12-20",
+            "thaw_progress": 75,
+            "thaw_interval": 5,
+            "thaw_coeff": 1.1,
+            "next_thaw_date": "2026-12-04",
+        }
+        packed = pack_cryo_due(row)
+        self.assertTrue(packed.startswith("CRYO|"))
+        unpacked = unpack_cryo_due(packed, "Заморожена")
+        self.assertEqual(unpacked["type"], "Заморожена")
+        self.assertTrue(unpacked["is_frozen"])
+        self.assertEqual(unpacked["thaw_progress"], 75)
+        self.assertEqual(unpacked["thaw_interval"], 5)
+        self.assertAlmostEqual(unpacked["thaw_coeff"], 1.1)
+        self.assertEqual(unpacked["next_thaw_date"], "2026-12-04")
+        self.assertEqual(unpacked["due_date"], "2026-12-20")
+
+    def test_34_reorder_prioritizes_due_cryo_cards(self):
+        """Созревшая к прогреву замороженная карточка (next_thaw_date <= today) выходит на 1-е место."""
+        today = date.today()
+        df = pd.DataFrame([
+            {"word": "nov", "type": "Выпускник", "interval": 0, "due_date": "", "next_thaw_date": ""},
+            {"word": "cryo_future", "type": "Заморожена", "interval": 1, "due_date": "", "next_thaw_date": (today + timedelta(days=3)).isoformat()},
+            {"word": "cryo_due", "type": "Заморожена", "interval": 20, "due_date": "", "next_thaw_date": today.isoformat()},
+        ])
+        res = reorder(df)
+        self.assertEqual(res.iloc[0]["word"], "cryo_due")
 
 
 if __name__ == "__main__":
