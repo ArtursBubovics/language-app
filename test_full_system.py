@@ -777,6 +777,39 @@ class TestCryosystemSRS2(unittest.TestCase):
         res = reorder(df)
         self.assertEqual(res.iloc[0]["word"], "cryo_due")
 
+    def test_35_concurrent_push_coalescing_prevents_duplicates(self):
+        """Серия быстрых кликов push_cloud_async коалесится без параллельных гонок (0 дублей в БД)."""
+        import time
+        from unittest.mock import patch
+
+        active_calls = 0
+        max_concurrent = 0
+        pushed_snaps = []
+
+        def fake_push(lid, tb_snapshot=None):
+            nonlocal active_calls, max_concurrent
+            active_calls += 1
+            if active_calls > max_concurrent:
+                max_concurrent = active_calls
+            time.sleep(0.03)
+            pushed_snaps.append(tb_snapshot)
+            active_calls -= 1
+            return True
+
+        with patch.object(project, "supabase_push", side_effect=fake_push):
+            project._PENDING_SNAPSHOTS.clear()
+            project._ACTIVE_PUSH_WORKERS.clear()
+            with patch.object(project, "cur_id", return_value="es"):
+                for _ in range(8):
+                    project.push_cloud_async("es")
+                deadline = time.time() + 2.0
+                while "es" in project._ACTIVE_PUSH_WORKERS and time.time() < deadline:
+                    time.sleep(0.01)
+
+        self.assertEqual(max_concurrent, 1, "Фоновые пуши не должны выполняться параллельно!")
+        self.assertGreaterEqual(len(pushed_snaps), 1)
+        self.assertLessEqual(len(pushed_snaps), 3, "Промежуточные клики должны сливаться в последний снимок!")
+
 
 if __name__ == "__main__":
     unittest.main()

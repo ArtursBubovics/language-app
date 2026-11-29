@@ -1664,7 +1664,9 @@ def supabase_pull(lid: str) -> bool:
         v_dedup = {}
         for r in v_rows_raw:
             k_pair = (r.get("word"), r.get("direction", "front"))
-            v_dedup[k_pair] = r  # keep latest by id
+            prev = v_dedup.get(k_pair)
+            if prev is None or (int(r.get("reviews") or 0), int(r.get("id") or 0)) >= (int(prev.get("reviews") or 0), int(prev.get("id") or 0)):
+                v_dedup[k_pair] = r
         v_rows = list(v_dedup.values())
     else:
         v_rows = []
@@ -1737,7 +1739,10 @@ def supabase_pull(lid: str) -> bool:
     if g_rows_raw:
         g_dedup = {}
         for r in g_rows_raw:
-            g_dedup[r.get("rule")] = r  # keep latest by id
+            k_rule = r.get("rule")
+            prev = g_dedup.get(k_rule)
+            if prev is None or (int(r.get("reviews") or 0), int(r.get("id") or 0)) >= (int(prev.get("reviews") or 0), int(prev.get("id") or 0)):
+                g_dedup[k_rule] = r
         g_rows = list(g_dedup.values())
     else:
         g_rows = []
@@ -1875,8 +1880,14 @@ def _safe_cloud_insert(client, table_name: str, rows: list):
                 raise e
 
 
+_CLOUD_PUSH_LOCK = threading.Lock()
+_PENDING_SNAPSHOTS = {}
+_PENDING_LOCK = threading.Lock()
+_ACTIVE_PUSH_WORKERS = set()
+
+
 def supabase_push(lid: str, tb_snapshot=None) -> bool:
-    """Выгружает текущее состояние языка в Supabase, включая weight, streak, due_date, star_days."""
+    """Выгружает текущее состояние языка в Supabase (потокобезопасно, без дублей при быстрых кликах)."""
     client = get_supabase_client()
     if not client:
         return False
@@ -1888,6 +1899,12 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
             tb = lang["tables"]
         except Exception:
             return False
+
+    with _CLOUD_PUSH_LOCK:
+        return _supabase_push_locked(client, lid, tb)
+
+
+def _supabase_push_locked(client, lid: str, tb) -> bool:
 
     # 1. Vocab (упаковываем Крио-метаданные в due_date + защита от затирания новых слов)
     v_base = {r["word"]: r for r in tb["vocab_base"].to_dict("records")}
@@ -2029,7 +2046,7 @@ def supabase_push(lid: str, tb_snapshot=None) -> bool:
 
 
 def push_cloud_async(lid=None):
-    """Фоновая отправка в Supabase без подвисания интерфейса."""
+    """Фоновая отправка в Supabase с коалесингом: быстрые клики сливаются в один актуальный пуш без гонок."""
     target_lid = lid or cur_id()
     try:
         lang = st.session_state["langs"][target_lid]
@@ -2040,11 +2057,23 @@ def push_cloud_async(lid=None):
     except Exception:
         tb_snapshot = None
 
+    with _PENDING_LOCK:
+        _PENDING_SNAPSHOTS[target_lid] = tb_snapshot
+        if target_lid in _ACTIVE_PUSH_WORKERS:
+            return
+        _ACTIVE_PUSH_WORKERS.add(target_lid)
+
     def worker():
-        try:
-            supabase_push(target_lid, tb_snapshot=tb_snapshot)
-        except Exception as e:
-            print(f"[Supabase Push Error]: {e}")
+        while True:
+            with _PENDING_LOCK:
+                if target_lid not in _PENDING_SNAPSHOTS:
+                    _ACTIVE_PUSH_WORKERS.discard(target_lid)
+                    break
+                snap = _PENDING_SNAPSHOTS.pop(target_lid)
+            try:
+                supabase_push(target_lid, tb_snapshot=snap)
+            except Exception as e:
+                print(f"[Supabase Push Error]: {e}")
 
     t = threading.Thread(target=worker, daemon=True)
     t.start()
